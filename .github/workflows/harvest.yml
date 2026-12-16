@@ -1,0 +1,44 @@
+name: Harvest Verified Python BugFix Dataset
+
+on:
+  schedule:
+    - cron: "15 */2 * * *"
+  workflow_dispatch:
+    inputs:
+      batch_size:
+        description: "Number of candidate tasks to partition and harvest"
+        required: false
+        default: "25"
+
+concurrency:
+  group: dataset-harvest
+  cancel-in-progress: false
+
+jobs:
+  generate-and-push:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run parallel verified harvest
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_DATASET_REPO: ${{ secrets.HF_DATASET_REPO }}
+          TRUSTED_PLANNER_JSON: ${{ secrets.TRUSTED_PLANNER_JSON }}
+          TRUSTED_JURY_JSON: ${{ secrets.TRUSTED_JURY_JSON }}
+          WORKERS_JSON: ${{ secrets.WORKERS_JSON }}
+          BATCH_SIZE: ${{ github.event.inputs.batch_size || '25' }}
+          CONCURRENCY: "6"
+        run: python pipeline.py
