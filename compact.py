@@ -22,6 +22,7 @@ def build_readme(repo_id: str, total_rows: int, domains: list[str], models: list
     updated = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
     domain_bullets = "\n".join(f"- {d}" for d in sorted(domains)[:20])
     model_list = ", ".join(f"`{m}`" for m in sorted(models))
+    fence = "`" * 3
 
     return f"""---
 license: apache-2.0
@@ -80,9 +81,97 @@ A synthetic, **execution-verified** Python 3.11 debugging and program-repair dat
 
 ## Quick Usage
 
-```python
+{fence}python
 from datasets import load_dataset
 
 ds = load_dataset("{repo_id}", split="train")
 print(ds[0]["bug_summary"])
 print(ds[0]["failure_traceback"])
+{fence}
+
+## Generation & Audit Models
+
+Synthetic candidates and reasoning audits were produced using: {model_list}.
+
+## Sample Domains Covered
+
+{domain_bullets}
+"""
+
+
+def main():
+    repo_id = os.environ["HF_DATASET_REPO"].strip()
+    hf_token = os.environ["HF_TOKEN"].strip()
+    squash = os.environ.get("SQUASH_HISTORY", "true").lower() == "true"
+
+    api = HfApi(token=hf_token)
+    files = api.list_repo_files(repo_id=repo_id, repo_type="dataset")
+    parquet_files = sorted(f for f in files if f.startswith("data/") and f.endswith(".parquet"))
+    if not parquet_files:
+        print("No parquet shards found to compact.")
+        return
+
+    deduped = {}
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        for rf in parquet_files:
+            local = hf_hub_download(
+                repo_id=repo_id,
+                filename=rf,
+                repo_type="dataset",
+                token=hf_token,
+                local_dir=tmp / "dl",
+            )
+            for r in pq.read_table(local).to_pylist():
+                rid = r.get("id")
+                if rid and rid not in deduped:
+                    deduped[rid] = r
+
+        clean_rows = sorted(deduped.values(), key=lambda x: x.get("created_at", ""))
+        if not clean_rows:
+            return
+
+        out_repo_path = "data/train-00000-of-00001.parquet"
+        local_merged = tmp / "train-00000-of-00001.parquet"
+        pq.write_table(
+            pa.Table.from_pylist(clean_rows),
+            local_merged,
+            compression="snappy",
+            write_page_index=True,
+        )
+
+        domains = list({r.get("domain", "general") for r in clean_rows if r.get("domain")})
+        models = list(
+            {r["generator_model"] for r in clean_rows if r.get("generator_model")}
+            | {r["judge_model"] for r in clean_rows if r.get("judge_model")}
+        )
+        readme_path = tmp / "README.md"
+        readme_path.write_text(build_readme(repo_id, len(clean_rows), domains, models), encoding="utf-8")
+
+        operations = [
+            CommitOperationAdd(path_in_repo=out_repo_path, path_or_fileobj=str(local_merged)),
+            CommitOperationAdd(path_in_repo="README.md", path_or_fileobj=str(readme_path)),
+        ]
+        for old_file in parquet_files:
+            if old_file != out_repo_path:
+                operations.append(CommitOperationDelete(path_in_repo=old_file))
+
+        api.create_commit(
+            repo_id=repo_id,
+            repo_type="dataset",
+            operations=operations,
+            commit_message=f"Compact {len(clean_rows)} verified rows and update README",
+        )
+        print(f"Committed {out_repo_path} and README.md ({len(clean_rows)} rows).")
+
+    if squash:
+        api.super_squash_history(
+            repo_id=repo_id,
+            repo_type="dataset",
+            commit_message=f"Squash history ({len(clean_rows)} rows)",
+        )
+        print("Squashed Hugging Face repository history.")
+
+
+if __name__ == "__main__":
+    main()
