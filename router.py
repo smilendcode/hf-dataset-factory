@@ -1,0 +1,320 @@
+import json
+import os
+import re
+import threading
+import time
+import httpx
+from openai import (
+    OpenAI,
+    RateLimitError,
+    BadRequestError,
+    APIStatusError,
+    APIConnectionError,
+    APITimeoutError,
+)
+
+
+class _ResponsesHTTPError(Exception):
+    def __init__(self, status_code: int, body: str):
+        super().__init__(f"HTTP-{status_code}")
+        self.status_code = status_code
+        self.body = body
+
+
+def _extract_json(text: str) -> dict:
+    cleaned = re.sub(r"<think>.*?</think>", "", text or "", flags=re.DOTALL).strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned.split("\n", 1)[1].rsplit("```", 1)[0].strip()
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start != -1 and end > start:
+            return json.loads(cleaned[start : end + 1])
+        raise
+
+
+def _extract_responses_text(obj: dict) -> str:
+    if isinstance(obj.get("output_text"), str) and obj["output_text"].strip():
+        return obj["output_text"].strip()
+    parts = []
+    for item in obj.get("output") or []:
+        if not isinstance(item, dict):
+            continue
+        for c in item.get("content") or []:
+            if isinstance(c, dict) and c.get("text"):
+                parts.append(c["text"])
+    return "".join(parts).strip()
+
+
+def _call_responses_sse(entry: dict, system_prompt: str, user_prompt: str) -> str:
+    url = entry["base_url"].rstrip("/") + "/responses"
+    headers = {
+        "Authorization": f"Bearer {entry['api_key']}",
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream",
+        **entry["extra_headers"],
+    }
+    payload = {
+        "model": entry["model"],
+        "instructions": system_prompt,
+        "input": [{"role": "user", "content": user_prompt}],
+        "store": False,
+        "stream": True,
+    }
+    with httpx.Client(timeout=entry["timeout"], follow_redirects=True) as client:
+        with client.stream("POST", url, headers=headers, json=payload) as resp:
+            if resp.status_code >= 400:
+                body = resp.read().decode("utf-8", errors="replace")[:160]
+                raise _ResponsesHTTPError(resp.status_code, body)
+
+            ctype = resp.headers.get("content-type", "")
+            if "text/event-stream" not in ctype:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                return _extract_responses_text(data)
+
+            deltas = []
+            final_text = ""
+            for line in resp.iter_lines():
+                if not line or not line.startswith("data:"):
+                    continue
+                raw = line[5:].strip()
+                if not raw or raw == "[DONE]":
+                    continue
+                try:
+                    ev = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                etype = ev.get("type", "")
+                if etype == "response.output_text.delta":
+                    deltas.append(ev.get("delta", ""))
+                elif etype == "response.output_text.done" and ev.get("text"):
+                    final_text = ev["text"]
+                elif etype == "response.completed":
+                    extracted = _extract_responses_text(ev.get("response") or ev)
+                    if extracted:
+                        final_text = extracted
+                elif etype in ("error", "response.failed"):
+                    raise _ResponsesHTTPError(500, "stream_error")
+
+            return "".join(deltas).strip() or final_text.strip()
+
+
+class ModelRouter:
+    """
+    Priority-ordered waterfall router supporting /v1/chat/completions and /v1/responses SSE,
+    provider-group concurrency caps, and sanitized logs (never prints URLs or raw error bodies).
+    """
+
+    def __init__(self, env_var: str, timeout: float = 90.0, fallback: "ModelRouter | None" = None):
+        raw = os.environ.get(env_var, "").strip() or "[]"
+        configs = json.loads(raw)
+        self.fallback = fallback
+        self._lock = threading.Lock()
+        self.entries = []
+        self._groups: dict[str, dict] = {}
+
+        for idx, cfg in enumerate(configs):
+            base_url = cfg["base_url"].strip()
+            api_key = cfg["api_key"].strip()
+            extra_headers = cfg.get("extra_headers") or {}
+            prov_timeout = float(cfg.get("timeout", timeout))
+            api_mode = cfg.get("api", "chat")
+
+            group_name = cfg.get("provider_group") or f"g{idx}"
+            group_cap = max(1, int(cfg.get("provider_max_inflight", 99)))
+            if group_name not in self._groups:
+                self._groups[group_name] = {
+                    "name": group_name,
+                    "inflight": 0,
+                    "max_inflight": group_cap,
+                    "cooldown_until": 0.0,
+                }
+            else:
+                self._groups[group_name]["max_inflight"] = min(
+                    self._groups[group_name]["max_inflight"], group_cap
+                )
+            group = self._groups[group_name]
+
+            client = None
+            if api_mode == "chat":
+                client = OpenAI(
+                    base_url=base_url,
+                    api_key=api_key,
+                    timeout=prov_timeout,
+                    max_retries=0,
+                    default_headers=extra_headers,
+                )
+
+            model_list = cfg.get("models") or [
+                {"name": cfg["name"], "id": cfg["model"], "max_inflight": cfg.get("max_inflight", 2)}
+            ]
+            for m in model_list:
+                m_api = m.get("api", api_mode)
+                m_client = client
+                if m_api == "chat" and m_client is None:
+                    m_client = OpenAI(
+                        base_url=base_url,
+                        api_key=api_key,
+                        timeout=float(m.get("timeout", prov_timeout)),
+                        max_retries=0,
+                        default_headers=extra_headers,
+                    )
+                self.entries.append(
+                    {
+                        "name": m["name"],
+                        "model": m["id"],
+                        "api": m_api,
+                        "base_url": base_url,
+                        "api_key": api_key,
+                        "extra_headers": extra_headers,
+                        "timeout": float(m.get("timeout", prov_timeout)),
+                        "client": m_client,
+                        "group": group,
+                        "max_inflight": max(1, int(m.get("max_inflight", group_cap))),
+                        "inflight": 0,
+                        "cooldown_until": 0.0,
+                        "supports_json_mode": True,
+                    }
+                )
+
+    def _acquire(self, tried_ids: set[int]):
+        deadline = time.monotonic() + 25.0
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                candidates = [e for e in self.entries if id(e) not in tried_ids]
+                if not candidates:
+                    return None, 0.0
+
+                for e in candidates:
+                    g = e["group"]
+                    if (
+                        e["cooldown_until"] <= now
+                        and g["cooldown_until"] <= now
+                        and e["inflight"] < e["max_inflight"]
+                        and g["inflight"] < g["max_inflight"]
+                    ):
+                        e["inflight"] += 1
+                        g["inflight"] += 1
+                        return e, 0.0
+
+                any_ready_but_busy = any(
+                    e["cooldown_until"] <= now and e["group"]["cooldown_until"] <= now
+                    for e in candidates
+                )
+                if not any_ready_but_busy:
+                    chosen = min(
+                        candidates,
+                        key=lambda x: max(x["cooldown_until"], x["group"]["cooldown_until"]),
+                    )
+                    g = chosen["group"]
+                    if g["inflight"] < g["max_inflight"]:
+                        wait = max(0.0, max(chosen["cooldown_until"], g["cooldown_until"]) - now)
+                        chosen["inflight"] += 1
+                        g["inflight"] += 1
+                        return chosen, min(wait, 10.0)
+
+            if time.monotonic() >= deadline:
+                return None, 0.0
+            time.sleep(0.3)
+
+    def _release(self, entry: dict):
+        with self._lock:
+            entry["inflight"] = max(0, entry["inflight"] - 1)
+            entry["group"]["inflight"] = max(0, entry["group"]["inflight"] - 1)
+
+    def chat_json(self, system_prompt: str, user_prompt: str, temperature: float = 0.7) -> tuple[dict, str]:
+        if not self.entries:
+            if self.fallback:
+                return self.fallback.chat_json(system_prompt, user_prompt, temperature)
+            raise RuntimeError("No providers configured.")
+
+        tried: set[int] = set()
+        errors: list[str] = []
+
+        for _ in range(len(self.entries)):
+            entry, wait = self._acquire(tried)
+            if entry is None:
+                break
+            tried.add(id(entry))
+            if wait > 0:
+                time.sleep(wait)
+
+            try:
+                if entry["api"] == "responses":
+                    content = _call_responses_sse(entry, system_prompt, user_prompt)
+                else:
+                    kwargs = {
+                        "model": entry["model"],
+                        "temperature": temperature,
+                        "messages": [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                    }
+                    if entry["supports_json_mode"]:
+                        kwargs["response_format"] = {"type": "json_object"}
+                    try:
+                        resp = entry["client"].chat.completions.create(**kwargs)
+                    except BadRequestError:
+                        if entry["supports_json_mode"]:
+                            entry["supports_json_mode"] = False
+                            kwargs.pop("response_format", None)
+                            resp = entry["client"].chat.completions.create(**kwargs)
+                        else:
+                            raise
+                    content = resp.choices[0].message.content or ""
+
+                return _extract_json(content), entry["name"]
+
+            except _ResponsesHTTPError as e:
+                body_lower = e.body.lower()
+                if e.status_code == 403 and "region" in body_lower:
+                    entry["group"]["cooldown_until"] = time.monotonic() + 3600.0
+                elif e.status_code in (403, 404):
+                    entry["cooldown_until"] = time.monotonic() + 600.0
+                elif e.status_code == 503:
+                    entry["group"]["cooldown_until"] = time.monotonic() + 300.0
+                elif e.status_code == 429:
+                    entry["cooldown_until"] = time.monotonic() + 60.0
+                elif e.status_code == 400 and "concurren" in body_lower:
+                    entry["group"]["cooldown_until"] = time.monotonic() + 20.0
+                else:
+                    entry["cooldown_until"] = time.monotonic() + 45.0
+                msg = f"{entry['name']}:HTTP-{e.status_code}"
+                print(f"  [router-skip] {msg}")
+                errors.append(msg)
+            except RateLimitError:
+                entry["cooldown_until"] = time.monotonic() + 60.0
+                msg = f"{entry['name']}:429"
+                print(f"  [router-skip] {msg}")
+                errors.append(msg)
+            except APIStatusError as e:
+                cd = 600.0 if e.status_code in (403, 404) else 35.0
+                entry["cooldown_until"] = time.monotonic() + cd
+                msg = f"{entry['name']}:HTTP-{e.status_code}"
+                print(f"  [router-skip] {msg}")
+                errors.append(msg)
+            except (APITimeoutError, httpx.TimeoutException):
+                entry["cooldown_until"] = time.monotonic() + 30.0
+                msg = f"{entry['name']}:Timeout"
+                print(f"  [router-skip] {msg}")
+                errors.append(msg)
+            except (APIConnectionError, httpx.ConnectError):
+                entry["group"]["cooldown_until"] = time.monotonic() + 120.0
+                msg = f"{entry['name']}:ConnError"
+                print(f"  [router-skip] {msg}")
+                errors.append(msg)
+            except Exception as e:
+                entry["cooldown_until"] = time.monotonic() + 25.0
+                msg = f"{entry['name']}:{type(e).__name__}"
+                print(f"  [router-skip] {msg}")
+                errors.append(msg)
+            finally:
+                self._release(entry)
+
+        if self.fallback:
+            return self.fallback.chat_json(system_prompt, user_prompt, temperature)
+        raise RuntimeError(" | ".join(errors[-5:]))
