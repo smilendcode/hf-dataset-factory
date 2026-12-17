@@ -306,33 +306,37 @@ class ModelRouter:
                 return _extract_json(content), tag
 
             except _ResponsesHTTPError as e:
-                body_lower = e.body.lower()
-                if e.status_code == 403 and "region" in body_lower:
-                    entry["group"]["cooldown_until"] = time.monotonic() + 3600.0
-                elif e.status_code in (403, 404):
-                    entry["cooldown_until"] = time.monotonic() + 600.0
-                elif e.status_code == 503:
-                    entry["group"]["cooldown_until"] = time.monotonic() + 300.0
-                elif e.status_code == 429:
-                    entry["cooldown_until"] = time.monotonic() + 60.0
-                elif e.status_code == 400 and "concurren" in body_lower:
-                    entry["group"]["cooldown_until"] = time.monotonic() + 20.0
-                else:
-                    entry["cooldown_until"] = time.monotonic() + 45.0
-                msg = f"{tag}:HTTP-{e.status_code}"
-                print(f"  [router-skip] {msg}", flush=True)
-                errors.append(msg)
+             body_lower = e.body.lower()
+             if e.status_code == 403 and "region" in body_lower:
+                 entry["group"]["cooldown_until"] = time.monotonic() + 3600.0
+             elif e.status_code in (403, 404):
+                 entry["cooldown_until"] = time.monotonic() + 600.0
+             elif e.status_code in (500, 502, 503, 504):
+                 entry["group"]["cooldown_until"] = time.monotonic() + 180.0
+             elif e.status_code == 429:
+                 entry["cooldown_until"] = time.monotonic() + 60.0
+             elif e.status_code == 400 and "concurren" in body_lower:
+                 entry["group"]["cooldown_until"] = time.monotonic() + 20.0
+             else:
+                 entry["cooldown_until"] = time.monotonic() + 45.0
+             msg = f"{tag}:HTTP-{e.status_code}"
+             print(f"  [router-skip] {msg}", flush=True)
+             errors.append(msg)
             except RateLimitError:
                 entry["cooldown_until"] = time.monotonic() + 60.0
                 msg = f"{tag}:429"
                 print(f"  [router-skip] {msg}", flush=True)
                 errors.append(msg)
             except APIStatusError as e:
-                cd = 600.0 if e.status_code in (403, 404) else 35.0
-                entry["cooldown_until"] = time.monotonic() + cd
-                msg = f"{tag}:HTTP-{e.status_code}"
-                print(f"  [router-skip] {msg}", flush=True)
-                errors.append(msg)
+             if e.status_code in (500, 502, 503, 504):
+                 entry["group"]["cooldown_until"] = time.monotonic() + 180.0
+             elif e.status_code in (403, 404):
+                 entry["cooldown_until"] = time.monotonic() + 600.0
+             else:
+                 entry["cooldown_until"] = time.monotonic() + 35.0
+             msg = f"{tag}:HTTP-{e.status_code}"
+             print(f"  [router-skip] {msg}", flush=True)
+             errors.append(msg)
             except (APITimeoutError, httpx.TimeoutException):
                 entry["group"]["cooldown_until"] = time.monotonic() + 120.0
                 msg = f"{tag}:Timeout"
