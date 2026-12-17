@@ -258,7 +258,7 @@ def main():
     tasks = []
     seed = datetime.datetime.now(datetime.timezone.utc).isoformat()
     while len(tasks) < batch_size:
-        need = min(25, batch_size - len(tasks))
+        need = min(5, batch_size - len(tasks))
         plan_json, planner_name = planner.chat_json(
             PLANNER_SYSTEM,
             f"Generate {need} completely distinct, non-overlapping Python debugging task briefs (seed={seed}-{len(tasks)}).",
