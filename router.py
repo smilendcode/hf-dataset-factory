@@ -26,13 +26,17 @@ def _extract_json(text: str) -> dict:
     if cleaned.startswith("```"):
         cleaned = cleaned.split("\n", 1)[1].rsplit("```", 1)[0].strip()
     try:
-        return json.loads(cleaned)
+        obj = json.loads(cleaned)
     except json.JSONDecodeError:
         start = cleaned.find("{")
         end = cleaned.rfind("}")
         if start != -1 and end > start:
-            return json.loads(cleaned[start : end + 1])
-        raise
+            obj = json.loads(cleaned[start : end + 1])
+        else:
+            raise
+    if not isinstance(obj, dict):
+        raise ValueError("Expected top-level JSON object")
+    return obj
 
 
 def _extract_responses_text(obj: dict) -> str:
@@ -113,7 +117,7 @@ def _call_responses_sse(entry: dict, system_prompt: str, user_prompt: str) -> st
 class ModelRouter:
     """
     Priority-ordered waterfall router supporting /v1/chat/completions (sync or streaming)
-    and /v1/responses SSE, with strict total wall-clock caps and sanitized logs.
+    and /v1/responses SSE, with whole-group timeout cooldowns and anonymous slot tags.
     """
 
     def __init__(self, env_var: str, timeout: float = 90.0, fallback: "ModelRouter | None" = None):
@@ -153,7 +157,6 @@ class ModelRouter:
                 m_api = m.get("api", api_mode)
                 m_timeout = float(m.get("timeout", prov_timeout))
                 m_stream = bool(m.get("stream", cfg.get("stream", False)))
-                # When streaming, use a shorter per-chunk inactivity timeout; wall-clock cap enforces m_timeout
                 client_timeout = min(m_timeout, 120.0) if m_stream else m_timeout
                 m_client = None
                 if m_api == "chat":
@@ -250,6 +253,7 @@ class ModelRouter:
             if wait > 0:
                 time.sleep(wait)
 
+            tag = f"{entry['group']['name']}/{entry['name']}"
             try:
                 if entry["api"] == "responses":
                     content = _call_responses_sse(entry, system_prompt, user_prompt)
@@ -289,13 +293,17 @@ class ModelRouter:
                         for chunk in resp:
                             if time.monotonic() > deadline:
                                 raise httpx.ReadTimeout("Total stream wall-clock timeout exceeded")
-                            if chunk.choices and chunk.choices[0].delta and chunk.choices[0].delta.content:
-                                parts.append(chunk.choices[0].delta.content)
+                            choices = getattr(chunk, "choices", None) or []
+                            if choices and getattr(choices[0], "delta", None) and choices[0].delta.content:
+                                parts.append(choices[0].delta.content)
                         content = "".join(parts)
                     else:
-                        content = resp.choices[0].message.content or ""
+                        choices = getattr(resp, "choices", None) or []
+                        if not choices or not getattr(choices[0], "message", None):
+                            raise ValueError("Empty choices in response")
+                        content = choices[0].message.content or ""
 
-                return _extract_json(content), entry["name"]
+                return _extract_json(content), tag
 
             except _ResponsesHTTPError as e:
                 body_lower = e.body.lower()
@@ -311,33 +319,33 @@ class ModelRouter:
                     entry["group"]["cooldown_until"] = time.monotonic() + 20.0
                 else:
                     entry["cooldown_until"] = time.monotonic() + 45.0
-                msg = f"{entry['name']}:HTTP-{e.status_code}"
+                msg = f"{tag}:HTTP-{e.status_code}"
                 print(f"  [router-skip] {msg}", flush=True)
                 errors.append(msg)
             except RateLimitError:
                 entry["cooldown_until"] = time.monotonic() + 60.0
-                msg = f"{entry['name']}:429"
+                msg = f"{tag}:429"
                 print(f"  [router-skip] {msg}", flush=True)
                 errors.append(msg)
             except APIStatusError as e:
                 cd = 600.0 if e.status_code in (403, 404) else 35.0
                 entry["cooldown_until"] = time.monotonic() + cd
-                msg = f"{entry['name']}:HTTP-{e.status_code}"
+                msg = f"{tag}:HTTP-{e.status_code}"
                 print(f"  [router-skip] {msg}", flush=True)
                 errors.append(msg)
             except (APITimeoutError, httpx.TimeoutException):
-                entry["cooldown_until"] = time.monotonic() + 30.0
-                msg = f"{entry['name']}:Timeout"
+                entry["group"]["cooldown_until"] = time.monotonic() + 120.0
+                msg = f"{tag}:Timeout"
                 print(f"  [router-skip] {msg}", flush=True)
                 errors.append(msg)
             except (APIConnectionError, httpx.ConnectError):
                 entry["group"]["cooldown_until"] = time.monotonic() + 120.0
-                msg = f"{entry['name']}:ConnError"
+                msg = f"{tag}:ConnError"
                 print(f"  [router-skip] {msg}", flush=True)
                 errors.append(msg)
             except Exception as e:
                 entry["cooldown_until"] = time.monotonic() + 25.0
-                msg = f"{entry['name']}:{type(e).__name__}"
+                msg = f"{tag}:{type(e).__name__}"
                 print(f"  [router-skip] {msg}", flush=True)
                 errors.append(msg)
             finally:
