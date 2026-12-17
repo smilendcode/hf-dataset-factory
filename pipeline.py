@@ -157,6 +157,19 @@ def merge_model_names(*names: str, keep_slot: bool = False) -> str:
     return "+".join(seen) or "unknown"
 
 
+def ensure_bug_summary(raw_summary: str, reasoning: str, bug_class: str) -> str:
+    s = (raw_summary or "").strip()
+    if s:
+        return s
+    text = (reasoning or "").strip()
+    if text.startswith("1. "):
+        text = text[3:].strip()
+    first = text.split(". ", 1)[0].strip()
+    if first:
+        return first if first.endswith(".") else first + "."
+    return bug_class
+
+
 def static_safety_check(code: str) -> tuple[bool, str]:
     try:
         tree = ast.parse(code)
