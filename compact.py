@@ -122,10 +122,27 @@ def main():
                 token=hf_token,
                 local_dir=tmp / "dl",
             )
+            local = hf_hub_download(
+                repo_id=repo_id,
+                filename=rf,
+                repo_type="dataset",
+                token=hf_token,
+                local_dir=tmp / "dl",
+            )
             for r in pq.read_table(local).to_pylist():
+                if not (r.get("bug_summary") or "").strip():
+                    text = (r.get("root_cause_reasoning") or "").strip()
+                    if text.startswith("1. "):
+                        text = text[3:].strip()
+                    first = text.split(". ", 1)[0].strip()
+                    r["bug_summary"] = (
+                        first if first.endswith(".") else (first + "." if first else "")
+                    ) or r.get("bug_class", "")
                 rid = r.get("id")
                 if rid and rid not in deduped:
                     deduped[rid] = r
+
+        clean_rows = sorted(deduped.values(), key=lambda x: x.get("created_at", ""))
 
         clean_rows = sorted(deduped.values(), key=lambda x: x.get("created_at", ""))
         if not clean_rows:
