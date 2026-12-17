@@ -34,6 +34,7 @@ jobs:
 
       - name: Run parallel verified harvest
         env:
+          PYTHONUNBUFFERED: "1"
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_DATASET_REPO: ${{ secrets.HF_DATASET_REPO }}
           TRUSTED_PLANNER_JSON: ${{ secrets.TRUSTED_PLANNER_JSON }}
@@ -41,4 +42,4 @@ jobs:
           WORKERS_JSON: ${{ secrets.WORKERS_JSON }}
           BATCH_SIZE: ${{ github.event.inputs.batch_size || '25' }}
           CONCURRENCY: "6"
-        run: python pipeline.py
+        run: python -u pipeline.py
