@@ -157,7 +157,7 @@ class ModelRouter:
                 m_api = m.get("api", api_mode)
                 m_timeout = float(m.get("timeout", prov_timeout))
                 m_stream = bool(m.get("stream", cfg.get("stream", False)))
-                client_timeout = min(m_timeout, 120.0) if m_stream else m_timeout
+                client_timeout = m_timeout
                 m_client = None
                 if m_api == "chat":
                     m_client = OpenAI(
@@ -190,7 +190,7 @@ class ModelRouter:
                 )
 
     def _acquire(self, tried_ids: set[int]):
-        deadline = time.monotonic() + 20.0
+        deadline = time.monotonic() + 60.0
         while True:
             with self._lock:
                 now = time.monotonic()
@@ -357,4 +357,4 @@ class ModelRouter:
 
         if self.fallback:
             return self.fallback.chat_json(system_prompt, user_prompt, temperature)
-        raise RuntimeError(" | ".join(errors[-5:]))
+        raise RuntimeError(" | ".join(errors[-5:]) or "All worker slots busy or cooling down")
