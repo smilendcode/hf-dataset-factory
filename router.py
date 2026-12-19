@@ -70,7 +70,7 @@ def _call_responses_sse(entry: dict, system_prompt: str, user_prompt: str) -> st
     deadline = time.monotonic() + entry["timeout"]
     http_timeout = httpx.Timeout(
         connect=20.0,
-        read=min(entry["timeout"], 90.0),
+        read=min(entry["timeout"], 150.0),
         write=30.0,
         pool=20.0,
     )
