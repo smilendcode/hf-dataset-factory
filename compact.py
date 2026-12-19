@@ -129,6 +129,17 @@ def main():
                 token=hf_token,
                 local_dir=tmp / "dl",
             )
+            MODEL_RENAMES = {
+                "gemini-4-neon-thinking": "gemini-4-neon-high",
+                "gemini-4-neon-thinking-medium": "gemini-4-neon-medium",
+                "gemini-4-neon": "gemini-4-neon-medium",
+            }
+            for r in pq.read_table(local).to_pylist():
+                for col in ("judge_model", "generator_model"):
+                    val = r.get(col) or ""
+                    if val:
+                        r[col] = "+".join(MODEL_RENAMES.get(p.strip(), p.strip()) for p in val.split("+"))
+                        
             for r in pq.read_table(local).to_pylist():
                 if not (r.get("bug_summary") or "").strip():
                     text = (r.get("root_cause_reasoning") or "").strip()
