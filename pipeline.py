@@ -300,7 +300,7 @@ def process_single_task(idx: int, total: int, task: dict, workers: ModelRouter, 
         f"</untrusted_worker_output>"
     )
     try:
-        verdict, jury_name = jury.chat_json(JURY_SYSTEM, jury_prompt, temperature=0.2)
+        verdict, jury_name = jury.chat_json(JURY_SYSTEM, jury_prompt, temperature=0.2, chat_id=task.get("_chat_id"))
     except Exception as e:
         print(f"[{idx}/{total}] Jury failed: {e}", flush=True)
         return None
@@ -372,22 +372,22 @@ def main():
             f"{k + 1}. Domain: {d} | Bug archetype: {b}" for k, (d, b) in enumerate(chunk_pairs)
         )
         try:
-            plan_json, planner_name = planner.chat_json(
-                PLANNER_SYSTEM,
-                f"Design {len(chunk_pairs)} completely distinct Python debugging task briefs for these exact assignments "
-                f"(seed={seed}-{start}):\n{assignment_lines}",
-                temperature=0.85,
-            )
-        except Exception as e:
-            print(f"Planner chunk failed after {len(tasks)} tasks: {e}", flush=True)
-            if tasks:
-                break
-            raise
-        chunk = plan_json.get("tasks", [])
-        print(f"Planner ({planner_name}) partitioned {len(chunk)} atomic tasks.", flush=True)
-        if not chunk:
-            break
-        tasks.extend(chunk[: len(chunk_pairs)])
+             plan_json, planner_name = planner.chat_json(
+                 PLANNER_SYSTEM,
+                 f"Design {len(chunk_pairs)} completely distinct Python debugging task briefs for these exact assignments "
+                 f"(seed={seed}-{start}):\n{assignment_lines}",
+                 temperature=0.85,
+              )
+         except Exception as e:
+             print(f"Planner chunk failed after {len(tasks)} tasks: {e}", flush=True)
+             if tasks:
+                 break
+             raise
+         chunk = plan_json.get("tasks", [])
+         print(f"Planner ({planner_name}) partitioned {len(chunk)} atomic tasks.", flush=True)
+         if not chunk:
+             break
+         tasks.extend(chunk[: len(chunk_pairs)])
 
     verified_rows = []
     seen_ids = set()
