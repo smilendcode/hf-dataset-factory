@@ -452,4 +452,40 @@ class ModelRouter:
             except RateLimitError:
                 entry["cooldown_until"] = time.monotonic() + 60.0
                 msg = f"{tag}:429"
-                print(f"
+                print(f"  [router-skip] {msg}", flush=True)
+                errors.append(msg)
+            except APIStatusError as e:
+                if e.status_code in (500, 502, 503, 504):
+                    entry["group"]["cooldown_until"] = time.monotonic() + 180.0
+                elif e.status_code in (401, 403, 404):
+                    entry["cooldown_until"] = time.monotonic() + 600.0
+                else:
+                    entry["cooldown_until"] = time.monotonic() + 35.0
+                msg = f"{tag}:HTTP-{e.status_code}"
+                print(f"  [router-skip] {msg}", flush=True)
+                errors.append(msg)
+            except (APITimeoutError, httpx.TimeoutException):
+                entry["group"]["cooldown_until"] = time.monotonic() + 120.0
+                msg = f"{tag}:Timeout"
+                print(f"  [router-skip] {msg}", flush=True)
+                errors.append(msg)
+            except (APIConnectionError, httpx.ConnectError):
+                entry["group"]["cooldown_until"] = time.monotonic() + 120.0
+                msg = f"{tag}:ConnError"
+                print(f"  [router-skip] {msg}", flush=True)
+                errors.append(msg)
+            except Exception as e:
+                entry["cooldown_until"] = time.monotonic() + 25.0
+                if isinstance(e, json.JSONDecodeError):
+                    preview = re.sub(r"\s+", " ", (content or "")).strip()[:120] or "<empty>"
+                    msg = f"{tag}:JSONDecodeError ({preview})"
+                else:
+                    msg = f"{tag}:{type(e).__name__}"
+                print(f"  [router-skip] {msg}", flush=True)
+                errors.append(msg)
+            finally:
+                self._release(entry)
+
+        if self.fallback:
+            return self.fallback.chat_json_with_meta(system_prompt, user_prompt, temperature, chat_id=chat_id)
+        raise RuntimeError(" | ".join(errors[-5:]) or "All worker slots busy or cooling down")
