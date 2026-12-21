@@ -39,6 +39,18 @@ def _extract_json(text: str) -> dict:
     return obj
 
 
+def _extract_chat_id(obj) -> str | None:
+    cid = getattr(obj, "chat_id", None)
+    if isinstance(cid, str) and cid.strip():
+        return cid.strip()
+    extra = getattr(obj, "model_extra", None)
+    if isinstance(extra, dict):
+        cid = extra.get("chat_id")
+        if isinstance(cid, str) and cid.strip():
+            return cid.strip()
+    return None
+
+
 def _extract_responses_text(obj: dict) -> str:
     if isinstance(obj.get("output_text"), str) and obj["output_text"].strip():
         return obj["output_text"].strip()
@@ -117,7 +129,7 @@ def _call_responses_sse(entry: dict, system_prompt: str, user_prompt: str) -> st
 class ModelRouter:
     """
     Priority-ordered waterfall router supporting /v1/chat/completions (sync or streaming)
-    and /v1/responses SSE, with whole-group timeout cooldowns and anonymous slot tags.
+    and /v1/responses SSE, with whole-group cooldowns and optional same-chat continuity.
     """
 
     def __init__(self, env_var: str, timeout: float = 90.0, fallback: "ModelRouter | None" = None):
@@ -157,13 +169,12 @@ class ModelRouter:
                 m_api = m.get("api", api_mode)
                 m_timeout = float(m.get("timeout", prov_timeout))
                 m_stream = bool(m.get("stream", cfg.get("stream", False)))
-                client_timeout = m_timeout
                 m_client = None
                 if m_api == "chat":
                     m_client = OpenAI(
                         base_url=base_url,
                         api_key=api_key,
-                        timeout=client_timeout,
+                        timeout=m_timeout,
                         max_retries=0,
                         default_headers=extra_headers,
                     )
@@ -182,6 +193,7 @@ class ModelRouter:
                         "inflight": 0,
                         "cooldown_until": 0.0,
                         "supports_json_mode": True,
+                        "supports_chat_id": bool(m.get("supports_chat_id", cfg.get("supports_chat_id", False))),
                         "stream": m_stream,
                         "reasoning_effort": m.get("reasoning_effort"),
                         "max_tokens": m.get("max_tokens"),
@@ -189,8 +201,9 @@ class ModelRouter:
                     }
                 )
 
-    def _acquire(self, tried_ids: set[int]):
-        deadline = time.monotonic() + 60.0
+    def _acquire(self, tried_ids: set[int], prefer_chat_id: bool = False):
+        wait_limit = 240.0 if prefer_chat_id else 60.0
+        deadline = time.monotonic() + wait_limit
         while True:
             with self._lock:
                 now = time.monotonic()
@@ -198,33 +211,54 @@ class ModelRouter:
                 if not candidates:
                     return None, 0.0
 
-                for e in candidates:
-                    g = e["group"]
-                    if (
-                        e["cooldown_until"] <= now
-                        and g["cooldown_until"] <= now
-                        and e["inflight"] < e["max_inflight"]
-                        and g["inflight"] < g["max_inflight"]
-                    ):
-                        e["inflight"] += 1
-                        g["inflight"] += 1
-                        return e, 0.0
+                if prefer_chat_id:
+                    sticky = [
+                        e
+                        for e in candidates
+                        if e.get("supports_chat_id")
+                        and e["cooldown_until"] <= now
+                        and e["group"]["cooldown_until"] <= now
+                    ]
+                    if sticky:
+                        for e in sticky:
+                            g = e["group"]
+                            if e["inflight"] < e["max_inflight"] and g["inflight"] < g["max_inflight"]:
+                                e["inflight"] += 1
+                                g["inflight"] += 1
+                                return e, 0.0
+                        if time.monotonic() >= deadline:
+                            sticky = []
+                    if not sticky:
+                        prefer_chat_id = False
 
-                any_ready_but_busy = any(
-                    e["cooldown_until"] <= now and e["group"]["cooldown_until"] <= now
-                    for e in candidates
-                )
-                if not any_ready_but_busy:
-                    chosen = min(
-                        candidates,
-                        key=lambda x: max(x["cooldown_until"], x["group"]["cooldown_until"]),
+                if not prefer_chat_id:
+                    for e in candidates:
+                        g = e["group"]
+                        if (
+                            e["cooldown_until"] <= now
+                            and g["cooldown_until"] <= now
+                            and e["inflight"] < e["max_inflight"]
+                            and g["inflight"] < g["max_inflight"]
+                        ):
+                            e["inflight"] += 1
+                            g["inflight"] += 1
+                            return e, 0.0
+
+                    any_ready_but_busy = any(
+                        e["cooldown_until"] <= now and e["group"]["cooldown_until"] <= now
+                        for e in candidates
                     )
-                    g = chosen["group"]
-                    if g["inflight"] < g["max_inflight"]:
-                        wait = max(0.0, max(chosen["cooldown_until"], g["cooldown_until"]) - now)
-                        chosen["inflight"] += 1
-                        g["inflight"] += 1
-                        return chosen, min(wait, 10.0)
+                    if not any_ready_but_busy:
+                        chosen = min(
+                            candidates,
+                            key=lambda x: max(x["cooldown_until"], x["group"]["cooldown_until"]),
+                        )
+                        g = chosen["group"]
+                        if g["inflight"] < g["max_inflight"]:
+                            wait = max(0.0, max(chosen["cooldown_until"], g["cooldown_until"]) - now)
+                            chosen["inflight"] += 1
+                            g["inflight"] += 1
+                            return chosen, min(wait, 10.0)
 
             if time.monotonic() >= deadline:
                 return None, 0.0
@@ -235,10 +269,26 @@ class ModelRouter:
             entry["inflight"] = max(0, entry["inflight"] - 1)
             entry["group"]["inflight"] = max(0, entry["group"]["inflight"] - 1)
 
-    def chat_json(self, system_prompt: str, user_prompt: str, temperature: float = 0.7) -> tuple[dict, str]:
+    def chat_json(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float = 0.7,
+        chat_id: str | None = None,
+    ) -> tuple[dict, str]:
+        data, tag, _ = self.chat_json_with_meta(system_prompt, user_prompt, temperature, chat_id=chat_id)
+        return data, tag
+
+    def chat_json_with_meta(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float = 0.7,
+        chat_id: str | None = None,
+    ) -> tuple[dict, str, str | None]:
         if not self.entries:
             if self.fallback:
-                return self.fallback.chat_json(system_prompt, user_prompt, temperature)
+                return self.fallback.chat_json_with_meta(system_prompt, user_prompt, temperature, chat_id=chat_id)
             raise RuntimeError("No providers configured.")
 
         tried: set[int] = set()
@@ -246,7 +296,7 @@ class ModelRouter:
         max_tries = min(len(self.entries), 6)
 
         for _ in range(max_tries):
-            entry, wait = self._acquire(tried)
+            entry, wait = self._acquire(tried, prefer_chat_id=bool(chat_id))
             if entry is None:
                 break
             tried.add(id(entry))
@@ -254,6 +304,7 @@ class ModelRouter:
                 time.sleep(wait)
 
             tag = f"{entry['group']['name']}/{entry['name']}"
+            returned_chat_id: str | None = None
             try:
                 if entry["api"] == "responses":
                     content = _call_responses_sse(entry, system_prompt, user_prompt)
@@ -272,71 +323,92 @@ class ModelRouter:
                         kwargs["reasoning_effort"] = entry["reasoning_effort"]
                     if entry["max_tokens"]:
                         kwargs["max_tokens"] = int(entry["max_tokens"])
-                    if entry["extra_body"]:
-                        kwargs["extra_body"] = entry["extra_body"]
+
+                    req_extra_body = dict(entry["extra_body"] or {})
+                    if chat_id and entry.get("supports_chat_id"):
+                        req_extra_body["chat_id"] = chat_id
+                        kwargs["extra_headers"] = {"X-Gemini-Chat-ID": chat_id}
+                    if req_extra_body:
+                        kwargs["extra_body"] = req_extra_body
                     if entry["stream"]:
                         kwargs["stream"] = True
 
-                    try:
-                        resp = entry["client"].chat.completions.create(**kwargs)
-                    except BadRequestError:
-                        if entry["supports_json_mode"]:
-                            entry["supports_json_mode"] = False
-                            kwargs.pop("response_format", None)
-                            resp = entry["client"].chat.completions.create(**kwargs)
-                        else:
-                            raise
-
                     if entry["stream"]:
+                        try:
+                            resp = entry["client"].chat.completions.create(**kwargs)
+                        except BadRequestError:
+                            if entry["supports_json_mode"]:
+                                entry["supports_json_mode"] = False
+                                kwargs.pop("response_format", None)
+                                resp = entry["client"].chat.completions.create(**kwargs)
+                            else:
+                                raise
+
                         deadline = time.monotonic() + entry["timeout"]
                         parts = []
                         for chunk in resp:
                             if time.monotonic() > deadline:
                                 raise httpx.ReadTimeout("Total stream wall-clock timeout exceeded")
+                            cid = _extract_chat_id(chunk)
+                            if cid:
+                                returned_chat_id = cid
                             choices = getattr(chunk, "choices", None) or []
                             if choices and getattr(choices[0], "delta", None) and choices[0].delta.content:
                                 parts.append(choices[0].delta.content)
                         content = "".join(parts)
                     else:
+                        try:
+                            raw_resp = entry["client"].chat.completions.with_raw_response.create(**kwargs)
+                        except BadRequestError:
+                            if entry["supports_json_mode"]:
+                                entry["supports_json_mode"] = False
+                                kwargs.pop("response_format", None)
+                                raw_resp = entry["client"].chat.completions.with_raw_response.create(**kwargs)
+                            else:
+                                raise
+                        resp = raw_resp.parse()
+                        returned_chat_id = (
+                            raw_resp.headers.get("x-gemini-chat-id") or _extract_chat_id(resp)
+                        )
                         choices = getattr(resp, "choices", None) or []
                         if not choices or not getattr(choices[0], "message", None):
                             raise ValueError("Empty choices in response")
                         content = choices[0].message.content or ""
 
-                return _extract_json(content), tag
+                return _extract_json(content), tag, returned_chat_id
 
             except _ResponsesHTTPError as e:
-             body_lower = e.body.lower()
-             if e.status_code == 403 and "region" in body_lower:
-                 entry["group"]["cooldown_until"] = time.monotonic() + 3600.0
-             elif e.status_code in (403, 404):
-                 entry["cooldown_until"] = time.monotonic() + 600.0
-             elif e.status_code in (500, 502, 503, 504):
-                 entry["group"]["cooldown_until"] = time.monotonic() + 180.0
-             elif e.status_code == 429:
-                 entry["cooldown_until"] = time.monotonic() + 60.0
-             elif e.status_code == 400 and "concurren" in body_lower:
-                 entry["group"]["cooldown_until"] = time.monotonic() + 20.0
-             else:
-                 entry["cooldown_until"] = time.monotonic() + 45.0
-             msg = f"{tag}:HTTP-{e.status_code}"
-             print(f"  [router-skip] {msg}", flush=True)
-             errors.append(msg)
+                body_lower = e.body.lower()
+                if e.status_code == 403 and "region" in body_lower:
+                    entry["group"]["cooldown_until"] = time.monotonic() + 3600.0
+                elif e.status_code in (401, 403, 404):
+                    entry["cooldown_until"] = time.monotonic() + 600.0
+                elif e.status_code in (500, 502, 503, 504):
+                    entry["group"]["cooldown_until"] = time.monotonic() + 180.0
+                elif e.status_code == 429:
+                    entry["cooldown_until"] = time.monotonic() + 60.0
+                elif e.status_code == 400 and "concurren" in body_lower:
+                    entry["group"]["cooldown_until"] = time.monotonic() + 20.0
+                else:
+                    entry["cooldown_until"] = time.monotonic() + 45.0
+                msg = f"{tag}:HTTP-{e.status_code}"
+                print(f"  [router-skip] {msg}", flush=True)
+                errors.append(msg)
             except RateLimitError:
                 entry["cooldown_until"] = time.monotonic() + 60.0
                 msg = f"{tag}:429"
                 print(f"  [router-skip] {msg}", flush=True)
                 errors.append(msg)
             except APIStatusError as e:
-             if e.status_code in (500, 502, 503, 504):
-                 entry["group"]["cooldown_until"] = time.monotonic() + 180.0
-             elif e.status_code in (403, 404):
-                 entry["cooldown_until"] = time.monotonic() + 600.0
-             else:
-                 entry["cooldown_until"] = time.monotonic() + 35.0
-             msg = f"{tag}:HTTP-{e.status_code}"
-             print(f"  [router-skip] {msg}", flush=True)
-             errors.append(msg)
+                if e.status_code in (500, 502, 503, 504):
+                    entry["group"]["cooldown_until"] = time.monotonic() + 180.0
+                elif e.status_code in (401, 403, 404):
+                    entry["cooldown_until"] = time.monotonic() + 600.0
+                else:
+                    entry["cooldown_until"] = time.monotonic() + 35.0
+                msg = f"{tag}:HTTP-{e.status_code}"
+                print(f"  [router-skip] {msg}", flush=True)
+                errors.append(msg)
             except (APITimeoutError, httpx.TimeoutException):
                 entry["group"]["cooldown_until"] = time.monotonic() + 120.0
                 msg = f"{tag}:Timeout"
@@ -356,5 +428,5 @@ class ModelRouter:
                 self._release(entry)
 
         if self.fallback:
-            return self.fallback.chat_json(system_prompt, user_prompt, temperature)
+            return self.fallback.chat_json_with_meta(system_prompt, user_prompt, temperature, chat_id=chat_id)
         raise RuntimeError(" | ".join(errors[-5:]) or "All worker slots busy or cooling down")
