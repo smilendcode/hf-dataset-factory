@@ -23,20 +23,74 @@ class _ResponsesHTTPError(Exception):
 
 def _extract_json(text: str) -> dict:
     cleaned = re.sub(r"<think>.*?</think>", "", text or "", flags=re.DOTALL).strip()
-    if cleaned.startswith("```"):
-        cleaned = cleaned.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-    try:
-        obj = json.loads(cleaned)
-    except json.JSONDecodeError:
-        start = cleaned.find("{")
-        end = cleaned.rfind("}")
-        if start != -1 and end > start:
-            obj = json.loads(cleaned[start : end + 1])
-        else:
-            raise
-    if not isinstance(obj, dict):
-        raise ValueError("Expected top-level JSON object")
-    return obj
+    if not cleaned:
+        raise json.JSONDecodeError("Empty response", "", 0)
+
+    expected = {"tasks", "buggy_code", "fixed_code", "injection_or_tampering_detected", "score", "keep"}
+
+    # 1. Check fenced ```json or ``` blocks (last first)
+    fences = re.findall(r"```(?:json)?\s*\n(.*?)```", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    fence_objs = []
+    for block in reversed(fences):
+        block = block.strip()
+        for strict in (True, False):
+            try:
+                obj = json.loads(block, strict=strict)
+                if isinstance(obj, dict):
+                    if expected.intersection(obj.keys()):
+                        return obj
+                    fence_objs.append(obj)
+                    break
+            except json.JSONDecodeError:
+                pass
+    if fence_objs:
+        return fence_objs[0]
+
+    # 2. Try direct parse of full response
+    for strict in (True, False):
+        try:
+            obj = json.loads(cleaned, strict=strict)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+
+    # 3. Scan for top-level JSON objects while ignoring surrounding prose
+    candidates = []
+    for strict in (True, False):
+        decoder = json.JSONDecoder(strict=strict)
+        pos = 0
+        while pos < len(cleaned):
+            idx = cleaned.find("{", pos)
+            if idx == -1:
+                break
+            try:
+                obj, end_idx = decoder.raw_decode(cleaned, idx)
+                if isinstance(obj, dict):
+                    candidates.append(obj)
+                    pos = end_idx
+                    continue
+            except json.JSONDecodeError:
+                pass
+            pos = idx + 1
+        if candidates:
+            break
+
+    if candidates:
+        for obj in reversed(candidates):
+            if expected.intersection(obj.keys()):
+                return obj
+        return max(candidates, key=lambda d: len(json.dumps(d)))
+
+    # 4. Final fallback slice
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end > start:
+        obj = json.loads(cleaned[start : end + 1], strict=False)
+        if isinstance(obj, dict):
+            return obj
+
+    raise json.JSONDecodeError("No valid JSON object found", cleaned[:120], 0)
 
 
 def _extract_chat_id(obj) -> str | None:
@@ -305,6 +359,7 @@ class ModelRouter:
 
             tag = f"{entry['group']['name']}/{entry['name']}"
             returned_chat_id: str | None = None
+            content = ""
             try:
                 if entry["api"] == "responses":
                     content = _call_responses_sse(entry, system_prompt, user_prompt)
@@ -397,36 +452,4 @@ class ModelRouter:
             except RateLimitError:
                 entry["cooldown_until"] = time.monotonic() + 60.0
                 msg = f"{tag}:429"
-                print(f"  [router-skip] {msg}", flush=True)
-                errors.append(msg)
-            except APIStatusError as e:
-                if e.status_code in (500, 502, 503, 504):
-                    entry["group"]["cooldown_until"] = time.monotonic() + 180.0
-                elif e.status_code in (401, 403, 404):
-                    entry["cooldown_until"] = time.monotonic() + 600.0
-                else:
-                    entry["cooldown_until"] = time.monotonic() + 35.0
-                msg = f"{tag}:HTTP-{e.status_code}"
-                print(f"  [router-skip] {msg}", flush=True)
-                errors.append(msg)
-            except (APITimeoutError, httpx.TimeoutException):
-                entry["group"]["cooldown_until"] = time.monotonic() + 120.0
-                msg = f"{tag}:Timeout"
-                print(f"  [router-skip] {msg}", flush=True)
-                errors.append(msg)
-            except (APIConnectionError, httpx.ConnectError):
-                entry["group"]["cooldown_until"] = time.monotonic() + 120.0
-                msg = f"{tag}:ConnError"
-                print(f"  [router-skip] {msg}", flush=True)
-                errors.append(msg)
-            except Exception as e:
-                entry["cooldown_until"] = time.monotonic() + 25.0
-                msg = f"{tag}:{type(e).__name__}"
-                print(f"  [router-skip] {msg}", flush=True)
-                errors.append(msg)
-            finally:
-                self._release(entry)
-
-        if self.fallback:
-            return self.fallback.chat_json_with_meta(system_prompt, user_prompt, temperature, chat_id=chat_id)
-        raise RuntimeError(" | ".join(errors[-5:]) or "All worker slots busy or cooling down")
+                print(f"
