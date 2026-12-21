@@ -9,6 +9,7 @@ import random
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import pyarrow as pa
@@ -300,7 +301,12 @@ def process_single_task(idx: int, total: int, task: dict, workers: ModelRouter, 
         f"</untrusted_worker_output>"
     )
     try:
-        verdict, jury_name = jury.chat_json(JURY_SYSTEM, jury_prompt, temperature=0.2, chat_id=task.get("_chat_id"))
+        verdict, jury_name, _ = jury.chat_json_with_meta(
+            JURY_SYSTEM,
+            jury_prompt,
+            temperature=0.2,
+            chat_id=task.get("_chat_id"),
+        )
     except Exception as e:
         print(f"[{idx}/{total}] Jury failed: {e}", flush=True)
         return None
@@ -329,10 +335,10 @@ def process_single_task(idx: int, total: int, task: dict, workers: ModelRouter, 
         "failure_traceback": trace,
         "fixed_code": candidate["fixed_code"],
         "bug_summary": ensure_bug_summary(
-         candidate.get("bug_summary", ""),
-         verdict.get("root_cause_reasoning", ""),
-         task["bug_class"],
-     ),
+            candidate.get("bug_summary", ""),
+            verdict.get("root_cause_reasoning", ""),
+            task["bug_class"],
+        ),
         "root_cause_reasoning": verdict["root_cause_reasoning"],
         "quality_score": int(verdict["score"]),
         "generator_model": merge_model_names(worker_name),
@@ -345,6 +351,8 @@ def main():
     batch_size = int(os.environ.get("BATCH_SIZE", "25"))
     concurrency = int(os.environ.get("CONCURRENCY", "6"))
     plan_chunk = int(os.environ.get("PLAN_CHUNK_SIZE", "5"))
+    max_run_sec = int(os.environ.get("MAX_RUN_MINUTES", "45")) * 60
+    run_deadline = time.monotonic() + max_run_sec
     repo_id = os.environ["HF_DATASET_REPO"].strip()
     hf_token = os.environ["HF_TOKEN"].strip()
 
@@ -372,35 +380,48 @@ def main():
             f"{k + 1}. Domain: {d} | Bug archetype: {b}" for k, (d, b) in enumerate(chunk_pairs)
         )
         try:
-             plan_json, planner_name = planner.chat_json(
-                 PLANNER_SYSTEM,
-                 f"Design {len(chunk_pairs)} completely distinct Python debugging task briefs for these exact assignments "
-                 f"(seed={seed}-{start}):\n{assignment_lines}",
-                 temperature=0.85,
-              )
-         except Exception as e:
-             print(f"Planner chunk failed after {len(tasks)} tasks: {e}", flush=True)
-             if tasks:
-                 break
-             raise
-         chunk = plan_json.get("tasks", [])
-         print(f"Planner ({planner_name}) partitioned {len(chunk)} atomic tasks.", flush=True)
-         if not chunk:
-             break
-         tasks.extend(chunk[: len(chunk_pairs)])
+            plan_json, planner_name, plan_chat_id = planner.chat_json_with_meta(
+                PLANNER_SYSTEM,
+                f"Design {len(chunk_pairs)} completely distinct Python debugging task briefs for these exact assignments "
+                f"(seed={seed}-{start}):\n{assignment_lines}",
+                temperature=0.85,
+            )
+        except Exception as e:
+            print(f"Planner chunk failed after {len(tasks)} tasks: {e}", flush=True)
+            if tasks:
+                break
+            raise
+        chunk = plan_json.get("tasks", [])[: len(chunk_pairs)]
+        for item in chunk:
+            if plan_chat_id:
+                item["_chat_id"] = plan_chat_id
+        cid_note = f" [chat={plan_chat_id}]" if plan_chat_id else ""
+        print(f"Planner ({planner_name}) partitioned {len(chunk)} atomic tasks.{cid_note}", flush=True)
+        if not chunk:
+            break
+        tasks.extend(chunk)
 
     verified_rows = []
     seen_ids = set()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
-        futures = [
-            pool.submit(process_single_task, i + 1, len(tasks), t, workers, jury)
-            for i, t in enumerate(tasks)
-        ]
-        for fut in concurrent.futures.as_completed(futures):
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=concurrency)
+    futures = [
+        pool.submit(process_single_task, i + 1, len(tasks), t, workers, jury)
+        for i, t in enumerate(tasks)
+    ]
+    try:
+        remaining = max(1.0, run_deadline - time.monotonic())
+        for fut in concurrent.futures.as_completed(futures, timeout=remaining):
             row = fut.result()
             if row and row["id"] not in seen_ids:
                 seen_ids.add(row["id"])
                 verified_rows.append(row)
+            if time.monotonic() >= run_deadline:
+                print("Soft time budget reached; stopping early to upload collected rows.", flush=True)
+                break
+    except concurrent.futures.TimeoutError:
+        print("Soft time budget reached; uploading rows verified so far.", flush=True)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
     worker_counts = collections.Counter(r["generator_model"] for r in verified_rows)
     print(f"Summary: {len(verified_rows)}/{len(tasks)} verified & accepted. By model: {dict(worker_counts)}", flush=True)
