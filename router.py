@@ -1,3 +1,4 @@
+from urllib.parse import urlparse
 import json
 import os
 import re
@@ -23,6 +24,18 @@ class _ResponsesHTTPError(Exception):
 
 class _BridgeError(Exception):
     pass
+
+
+def _classify_http(status_code: int, body: str) -> str:
+    low = (body or "").lower()
+    if status_code == 451 or (
+        status_code == 403
+        and any(k in low for k in ("region", "country", "geo", "location", "not available", "not supported", "mainland"))
+    ):
+        return "GEO/IP-403"
+    if any(m in low for m in ("just a moment", "cloudflare", "<!doctype html", "<html", "attention required")):
+        return "WAF/HTML"
+    return f"HTTP-{status_code}"
 
 
 def _sanitize_json_candidate(raw: str) -> str:
@@ -297,6 +310,17 @@ class ModelRouter:
                         "reasoning_effort": m.get("reasoning_effort"),
                         "max_tokens": m.get("max_tokens"),
                         "extra_body": m.get("extra_body"),
+                        "host": urlparse(base_url).netloc or base_url,
+                        "bench_reason": "",
+                        "stats": {
+                            "calls": 0,
+                            "ok": 0,
+                            "fails": 0,
+                            "ok_latencies": [],
+                            "max_latency": 0.0,
+                            "errors": {},
+                            "last_error": "",
+                        },
                     }
                 )
 
@@ -308,6 +332,7 @@ class ModelRouter:
         with self._lock:
             already = entry["benched"]
             entry["benched"] = True
+            entry["bench_reason"] = reason
             entry["cooldown_until"] = time.monotonic() + 86400.0
         if not already:
             tag = f"{entry['group']['name']}/{entry['name']}"
@@ -384,6 +409,44 @@ class ModelRouter:
             entry["inflight"] = max(0, entry["inflight"] - 1)
             entry["group"]["inflight"] = max(0, entry["group"]["inflight"] - 1)
 
+    def _record(self, entry: dict, ok: bool, dt: float, err_key: str = "", detail: str = ""):
+        with self._lock:
+            st = entry["stats"]
+            st["calls"] += 1
+            st["max_latency"] = max(st["max_latency"], dt)
+            if ok:
+                st["ok"] += 1
+                st["ok_latencies"].append(dt)
+            else:
+                st["fails"] += 1
+                if err_key:
+                    st["errors"][err_key] = st["errors"].get(err_key, 0) + 1
+                if detail:
+                    st["last_error"] = re.sub(r"\s+", " ", detail).strip()[:100].replace("|", "/")
+
+    def report_rows(self, role: str) -> list[dict]:
+        rows = []
+        with self._lock:
+            for e in self.entries:
+                st = e["stats"]
+                avg_s = sum(st["ok_latencies"]) / len(st["ok_latencies"]) if st["ok_latencies"] else 0.0
+                rows.append(
+                    {
+                        "role": role,
+                        "tag": f"{e['group']['name']}/{e['name']}",
+                        "host": e["host"],
+                        "calls": st["calls"],
+                        "ok": st["ok"],
+                        "fails": st["fails"],
+                        "avg_s": avg_s,
+                        "max_s": st["max_latency"],
+                        "benched": e["bench_reason"] if e["benched"] else "",
+                        "errors": dict(st["errors"]),
+                        "last_error": st["last_error"],
+                    }
+                )
+        return rows
+
     def chat_json(
         self,
         system_prompt: str,
@@ -421,6 +484,7 @@ class ModelRouter:
             tag = f"{entry['group']['name']}/{entry['name']}"
             returned_chat_id: str | None = None
             content = ""
+            t0 = time.monotonic()
             try:
                 if entry["api"] == "responses":
                     content = _call_responses_sse(entry, system_prompt, user_prompt)
@@ -495,9 +559,12 @@ class ModelRouter:
                 if stripped.startswith(("Bridge Error", "Bridge Timeout")):
                     raise _BridgeError(stripped[:120])
 
-                return _extract_json(content), tag, returned_chat_id
+                parsed = _extract_json(content)
+                self._record(entry, True, time.monotonic() - t0)
+                return parsed, tag, returned_chat_id
 
             except _BridgeError as e:
+                self._record(entry, False, time.monotonic() - t0, "BridgeError", str(e))
                 entry["group"]["cooldown_until"] = time.monotonic() + (
                     60.0 if "Timeout" in str(e) else 90.0
                 )
@@ -505,7 +572,9 @@ class ModelRouter:
                 print(f"  [router-skip] {msg}", flush=True)
                 errors.append(msg)
             except _ResponsesHTTPError as e:
-                if not self._maybe_bench(entry, f"HTTP-{e.status_code}"):
+                err_key = _classify_http(e.status_code, e.body)
+                self._record(entry, False, time.monotonic() - t0, err_key, e.body)
+                if not self._maybe_bench(entry, err_key):
                     body_lower = e.body.lower()
                     if e.status_code == 403 and "region" in body_lower:
                         entry["group"]["cooldown_until"] = time.monotonic() + 3600.0
@@ -519,41 +588,52 @@ class ModelRouter:
                         entry["group"]["cooldown_until"] = time.monotonic() + 20.0
                     else:
                         entry["cooldown_until"] = time.monotonic() + 45.0
-                msg = f"{tag}:HTTP-{e.status_code}"
+                msg = f"{tag}:{err_key}"
                 print(f"  [router-skip] {msg}", flush=True)
                 errors.append(msg)
-            except RateLimitError:
+            except RateLimitError as e:
+                self._record(entry, False, time.monotonic() - t0, "429", str(e))
                 if not self._maybe_bench(entry, "429"):
                     entry["cooldown_until"] = time.monotonic() + 60.0
                 msg = f"{tag}:429"
                 print(f"  [router-skip] {msg}", flush=True)
                 errors.append(msg)
             except APIStatusError as e:
-                if not self._maybe_bench(entry, f"HTTP-{e.status_code}"):
+                raw_body = ""
+                if getattr(e, "response", None) is not None:
+                    try:
+                        raw_body = e.response.text or ""
+                    except Exception:
+                        raw_body = str(e)
+                else:
+                    raw_body = str(e)
+                err_key = _classify_http(e.status_code, raw_body)
+                self._record(entry, False, time.monotonic() - t0, err_key, raw_body)
+                if not self._maybe_bench(entry, err_key):
                     if e.status_code in (500, 502, 503, 504):
                         entry["group"]["cooldown_until"] = time.monotonic() + 180.0
                     elif e.status_code in (401, 403, 404):
                         entry["cooldown_until"] = time.monotonic() + 600.0
                     else:
                         entry["cooldown_until"] = time.monotonic() + 35.0
-                msg = f"{tag}:HTTP-{e.status_code}"
+                msg = f"{tag}:{err_key}"
                 print(f"  [router-skip] {msg}", flush=True)
                 errors.append(msg)
-            except (APITimeoutError, httpx.TimeoutException):
+            except (APITimeoutError, httpx.TimeoutException) as e:
+                self._record(entry, False, time.monotonic() - t0, "Timeout", str(e))
                 if not self._maybe_bench(entry, "Timeout"):
                     entry["group"]["cooldown_until"] = time.monotonic() + 120.0
                 msg = f"{tag}:Timeout"
                 print(f"  [router-skip] {msg}", flush=True)
                 errors.append(msg)
-            except (APIConnectionError, httpx.ConnectError):
+            except (APIConnectionError, httpx.ConnectError) as e:
+                self._record(entry, False, time.monotonic() - t0, "ConnError", str(e))
                 if not self._maybe_bench(entry, "ConnError"):
                     entry["group"]["cooldown_until"] = time.monotonic() + 120.0
                 msg = f"{tag}:ConnError"
                 print(f"  [router-skip] {msg}", flush=True)
                 errors.append(msg)
             except Exception as e:
-                if not self._maybe_bench(entry, type(e).__name__):
-                    entry["cooldown_until"] = time.monotonic() + 25.0
                 if isinstance(e, json.JSONDecodeError):
                     flat = re.sub(r"\s+", " ", (content or "")).strip()
                     if not flat:
@@ -562,9 +642,14 @@ class ModelRouter:
                         preview = flat
                     else:
                         preview = f"{flat[:80]} ... {flat[-80:]}"
-                    msg = f"{tag}:JSONDecodeError ({e.msg} | {preview})"
+                    detail = f"{e.msg} | {preview}"
+                    msg = f"{tag}:JSONDecodeError ({detail})"
                 else:
+                    detail = str(e)
                     msg = f"{tag}:{type(e).__name__}"
+                self._record(entry, False, time.monotonic() - t0, type(e).__name__, detail)
+                if not self._maybe_bench(entry, type(e).__name__):
+                    entry["cooldown_until"] = time.monotonic() + 25.0
                 print(f"  [router-skip] {msg}", flush=True)
                 errors.append(msg)
             finally:
