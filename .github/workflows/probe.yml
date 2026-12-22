@@ -1,0 +1,33 @@
+name: Probe Providers & Models
+
+on:
+  workflow_dispatch:
+    inputs:
+      timeout_sec:
+        description: "Per-model timeout in seconds"
+        required: false
+        default: "45"
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+      - run: pip install -r requirements.txt
+      - name: Run Cloud IP Provider Probe
+        env:
+          TRUSTED_PLANNER_JSON: ${{ secrets.TRUSTED_PLANNER_JSON }}
+          TRUSTED_JURY_JSON: ${{ secrets.TRUSTED_JURY_JSON }}
+          WORKERS_JSON: ${{ secrets.WORKERS_JSON }}
+        run: python -u probe.py --timeout "${{ github.event.inputs.timeout_sec || '45' }}" --out probe_cloud.json
+      - name: Upload Cloud Probe JSON
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe-cloud-report
+          path: probe_cloud.json
+          retention-days: 14
