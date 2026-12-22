@@ -7,6 +7,12 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from huggingface_hub import CommitOperationAdd, CommitOperationDelete, HfApi, hf_hub_download
 
+MODEL_RENAMES = {
+    "gemini-4-neon-thinking": "gemini-4-neon-high",
+    "gemini-4-neon-thinking-medium": "gemini-4-neon-medium",
+    "gemini-4-neon": "gemini-4-neon-medium",
+}
+
 
 def size_category(n: int) -> str:
     if n < 1_000:
@@ -27,37 +33,37 @@ def build_readme(repo_id: str, total_rows: int, domains: list[str], models: list
     return f"""---
 license: apache-2.0
 task_categories:
-  - text-generation
+- text-generation
 language:
-  - en
+- en
 tags:
-  - code
-  - python
-  - debugging
-  - bug-fixing
-  - synthetic
-  - rlvr
-  - pytest-verified
+- code
+- python
+- debugging
+- bug-fixing
+- synthetic
+- rlvr
+- pytest-verified
 pretty_name: Python BugFix RLVR (Pytest-Verified)
 size_categories:
-  - {size_category(total_rows)}
+- {size_category(total_rows)}
 ---
 
 # Python BugFix RLVR (Pytest-Verified)
 
 A synthetic, **execution-verified** Python 3.11 debugging and program-repair dataset designed for Reinforcement Learning with Verifiable Rewards (RLVR), coding evaluation, and bug-localization fine-tuning.
 
-* **Verified samples:** `{total_rows:,}` (last compacted: `{updated}`)
-* **Runtime requirement:** Python 3.11 standard library only (zero external packages, zero network or shell dependencies)
-* **Verification standard:** Every row passes an automated static AST safety check, a **double-gate `pytest` execution check**, and an independent LLM quality audit (score >= 4/5).
+- **Verified samples:** `{total_rows:,}` (last compacted: `{updated}`)
+- **Runtime requirement:** Python 3.11 standard library only (zero external packages, zero network or shell dependencies)
+- **Verification standard:** Every row passes an automated static AST safety check, a **double-gate `pytest` execution check**, and an independent LLM quality audit (score >= 4/5).
 
 ## Verification Pipeline
 
 1. **Task Partitioning:** Independent problem specifications are generated across diverse backend, systems, and data-processing domains.
 2. **AST Safety Gate:** Submissions are parsed statically to block unsafe imports (`subprocess`, `socket`, `os.environ`, `eval`, etc.).
 3. **Double-Gate `pytest` Execution:**
-   * **Gate 1 (Reproducible Bug):** Running `pytest` against `buggy_code` must execute cleanly and fail assertions (`exit code == 1`).
-   * **Gate 2 (Verified Fix):** Running the exact same `pytest` suite against `fixed_code` must pass 100% (`exit code == 0`).
+  - **Gate 1 (Reproducible Bug):** Running `pytest` against `buggy_code` must execute cleanly and fail assertions (`exit code == 1`).
+  - **Gate 2 (Verified Fix):** Running the exact same `pytest` suite against `fixed_code` must pass 100% (`exit code == 0`).
 4. **Quality & Reasoning Audit:** Passing tasks are scored (1–5) for defect realism and test rigor, producing step-by-step `root_cause_reasoning`. Only rows scoring 4 or 5 are kept.
 
 ## Schema
@@ -122,25 +128,13 @@ def main():
                 token=hf_token,
                 local_dir=tmp / "dl",
             )
-            local = hf_hub_download(
-                repo_id=repo_id,
-                filename=rf,
-                repo_type="dataset",
-                token=hf_token,
-                local_dir=tmp / "dl",
-            )
-            MODEL_RENAMES = {
-                "gemini-4-neon-thinking": "gemini-4-neon-high",
-                "gemini-4-neon-thinking-medium": "gemini-4-neon-medium",
-                "gemini-4-neon": "gemini-4-neon-medium",
-            }
             for r in pq.read_table(local).to_pylist():
                 for col in ("judge_model", "generator_model"):
                     val = r.get(col) or ""
                     if val:
-                        r[col] = "+".join(MODEL_RENAMES.get(p.strip(), p.strip()) for p in val.split("+"))
-                        
-            for r in pq.read_table(local).to_pylist():
+                        r[col] = "+".join(
+                            MODEL_RENAMES.get(p.strip(), p.strip()) for p in val.split("+")
+                        )
                 if not (r.get("bug_summary") or "").strip():
                     text = (r.get("root_cause_reasoning") or "").strip()
                     if text.startswith("1. "):
@@ -152,8 +146,6 @@ def main():
                 rid = r.get("id")
                 if rid and rid not in deduped:
                     deduped[rid] = r
-
-        clean_rows = sorted(deduped.values(), key=lambda x: x.get("created_at", ""))
 
         clean_rows = sorted(deduped.values(), key=lambda x: x.get("created_at", ""))
         if not clean_rows:
