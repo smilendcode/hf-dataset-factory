@@ -25,6 +25,33 @@ WAF_MARKERS = (
     "just a moment", "cf-browser-verification", "attention required",
     "cloudflare", "<!doctype html", "<html", "access denied |",
 )
+_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_GENERIC_LABELS = {
+    "api", "sub", "www", "inference", "integrate", "free", "cloud", "prod", "app", "gateway",
+}
+
+
+def _collect_private_tokens(base_url: str) -> list[str]:
+    host = (urlparse(base_url).netloc or "").split(":")[0].lower().strip()
+    if not host or host in ("localhost", "127.0.0.1", "::1"):
+        return []
+    tokens = {host}
+    parts = host.split(".")
+    if len(parts) >= 2:
+        tokens.add(".".join(parts[-2:]))
+        for p in parts[:-1]:
+            if len(p) >= 4 and p not in _GENERIC_LABELS:
+                tokens.add(p)
+    return sorted(tokens, key=len, reverse=True)
+
+
+def _scrub_private(text: str, tokens: list[str]) -> str:
+    s = _URL_RE.sub("[url]", text or "")
+    s = _IP_RE.sub("[ip]", s)
+    for tok in tokens:
+        s = re.sub(re.escape(tok), "[redacted]", s, flags=re.IGNORECASE)
+    return s
 
 
 def classify_http(status_code: int, ctype: str, body: str) -> str:
@@ -33,7 +60,7 @@ def classify_http(status_code: int, ctype: str, body: str) -> str:
     if status_code == 451 or (status_code == 403 and any(k in low for k in GEO_KEYWORDS)):
         return "GEO/IP BLOCK"
     if "text/html" in ct or any(m in low for m in WAF_MARKERS):
-        return "CLOUDFLARE/WAF"
+        return "WAF/HTML"
     if status_code == 403:
         return "GEO/IP OR 403"
     if status_code == 401:
@@ -49,14 +76,15 @@ def classify_http(status_code: int, ctype: str, body: str) -> str:
     return f"HTTP-{status_code}"
 
 
-def clean_snippet(text: str, limit: int = 110) -> str:
-    s = re.sub(r"\s+", " ", (text or "")).strip()
+def clean_snippet(text: str, tokens: list[str], limit: int = 110) -> str:
+    s = re.sub(r"\s+", " ", _scrub_private(text or "", tokens)).strip()
     return s[:limit].replace("|", "/")
 
 
-def load_targets(secrets_dir: Path | None) -> list[dict]:
+def load_targets(secrets_dir: Path | None) -> tuple[list[dict], list[str]]:
     dedup: dict[tuple, dict] = {}
     order: list[tuple] = []
+    private_tokens: set[str] = set()
 
     for role, env_name, filename in ROLES:
         raw = os.environ.get(env_name, "").strip()
@@ -70,6 +98,7 @@ def load_targets(secrets_dir: Path | None) -> list[dict]:
         for idx, cfg in enumerate(configs):
             base_url = cfg["base_url"].strip()
             api_key = cfg["api_key"].strip()
+            private_tokens.update(_collect_private_tokens(base_url))
             group = cfg.get("provider_group") or f"{role}_{idx}"
             cap = max(1, int(cfg.get("provider_max_inflight", 2)))
             api_mode = cfg.get("api", "chat")
@@ -92,7 +121,6 @@ def load_targets(secrets_dir: Path | None) -> list[dict]:
                     "model_id": m["id"],
                     "api": m_api,
                     "base_url": base_url,
-                    "host": urlparse(base_url).netloc or base_url,
                     "api_key": api_key,
                     "cap": min(cap, max(1, int(m.get("max_inflight", cap)))),
                     "stream": bool(m.get("stream", cfg.get("stream", False))),
@@ -102,10 +130,11 @@ def load_targets(secrets_dir: Path | None) -> list[dict]:
                     "extra_body": m.get("extra_body"),
                 }
                 order.append(key)
-    return [dedup[k] for k in order]
+
+    return [dedup[k] for k in order], sorted(private_tokens, key=len, reverse=True)
 
 
-def probe_one(target: dict, sem: threading.Semaphore, max_timeout: float) -> dict:
+def probe_one(target: dict, sem: threading.Semaphore, max_timeout: float, tokens: list[str]) -> dict:
     timeout_s = min(target["timeout"], max_timeout)
     if target["group"] == "t1":
         timeout_s = min(target["timeout"], max(max_timeout, 75.0))
@@ -148,7 +177,6 @@ def probe_one(target: dict, sem: threading.Semaphore, max_timeout: float) -> dic
         "group": target["group"],
         "name": target["name"],
         "model_id": target["model_id"],
-        "host": target["host"],
         "ok": False,
         "category": "UNKNOWN",
         "http_status": None,
@@ -168,13 +196,13 @@ def probe_one(target: dict, sem: threading.Semaphore, max_timeout: float) -> dic
                         if resp.status_code >= 400:
                             body = resp.read().decode("utf-8", errors="replace")
                             res["category"] = classify_http(resp.status_code, ctype, body)
-                            res["detail"] = clean_snippet(body)
+                            res["detail"] = clean_snippet(body, tokens)
                             res["latency_s"] = round(time.monotonic() - t0, 2)
                             return res
 
                         if "text/event-stream" not in ctype.lower():
                             body = resp.read().decode("utf-8", errors="replace")
-                            return _finalize_body(res, ctype, body, t0)
+                            return _finalize_body(res, ctype, body, t0, tokens)
 
                         parts = []
                         final_text = ""
@@ -193,7 +221,7 @@ def probe_one(target: dict, sem: threading.Semaphore, max_timeout: float) -> dic
                                 continue
                             if isinstance(ev, dict) and ev.get("error"):
                                 res["category"] = "STREAM ERROR"
-                                res["detail"] = clean_snippet(json.dumps(ev["error"]))
+                                res["detail"] = clean_snippet(json.dumps(ev["error"]), tokens)
                                 res["latency_s"] = round(time.monotonic() - t0, 2)
                                 return res
                             if is_responses:
@@ -208,7 +236,7 @@ def probe_one(target: dict, sem: threading.Semaphore, max_timeout: float) -> dic
                                 if delta:
                                     parts.append(delta)
                         content = "".join(parts).strip() or final_text.strip()
-                        return _finalize_content(res, content, t0)
+                        return _finalize_content(res, content, t0, tokens)
                 else:
                     resp = client.post(url, headers=headers, json=payload)
                     res["http_status"] = resp.status_code
@@ -216,39 +244,39 @@ def probe_one(target: dict, sem: threading.Semaphore, max_timeout: float) -> dic
                     body = resp.text
                     if resp.status_code >= 400:
                         res["category"] = classify_http(resp.status_code, ctype, body)
-                        res["detail"] = clean_snippet(body)
+                        res["detail"] = clean_snippet(body, tokens)
                         res["latency_s"] = round(time.monotonic() - t0, 2)
                         return res
-                    return _finalize_body(res, ctype, body, t0)
+                    return _finalize_body(res, ctype, body, t0, tokens)
         except httpx.TimeoutException as e:
             res["category"] = "TIMEOUT"
-            res["detail"] = clean_snippet(str(e) or f"exceeded {timeout_s:.0f}s")
+            res["detail"] = clean_snippet(str(e) or f"exceeded {timeout_s:.0f}s", tokens)
         except httpx.ConnectError as e:
             res["category"] = "CONN ERROR"
-            res["detail"] = clean_snippet(str(e))
+            res["detail"] = clean_snippet(str(e), tokens)
         except Exception as e:
             res["category"] = type(e).__name__
-            res["detail"] = clean_snippet(str(e))
+            res["detail"] = clean_snippet(str(e), tokens)
         res["latency_s"] = round(time.monotonic() - t0, 2)
         return res
 
 
-def _finalize_body(res: dict, ctype: str, body: str, t0: float) -> dict:
+def _finalize_body(res: dict, ctype: str, body: str, t0: float, tokens: list[str]) -> dict:
     if "text/html" in ctype.lower() or any(m in body.lower() for m in WAF_MARKERS):
-        res["category"] = "CLOUDFLARE/WAF"
-        res["detail"] = clean_snippet(body)
+        res["category"] = "WAF/HTML"
+        res["detail"] = clean_snippet(body, tokens)
         res["latency_s"] = round(time.monotonic() - t0, 2)
         return res
     try:
         data = json.loads(body)
     except json.JSONDecodeError:
         res["category"] = "BAD HTTP JSON"
-        res["detail"] = clean_snippet(body)
+        res["detail"] = clean_snippet(body, tokens)
         res["latency_s"] = round(time.monotonic() - t0, 2)
         return res
     if isinstance(data, dict) and data.get("error"):
         res["category"] = "API ERROR"
-        res["detail"] = clean_snippet(json.dumps(data["error"]))
+        res["detail"] = clean_snippet(json.dumps(data["error"]), tokens)
         res["latency_s"] = round(time.monotonic() - t0, 2)
         return res
     content = ""
@@ -257,15 +285,26 @@ def _finalize_body(res: dict, ctype: str, body: str, t0: float) -> dict:
             content = ((data["choices"][0] or {}).get("message") or {}).get("content") or ""
         elif data.get("output_text"):
             content = data["output_text"]
-    return _finalize_content(res, content, t0)
+        elif isinstance(data.get("output"), list):
+            parts = []
+            for item in data["output"]:
+                for c in item.get("content", []) if isinstance(item, dict) else []:
+                    if isinstance(c, dict) and c.get("text"):
+                        parts.append(c["text"])
+            content = "".join(parts)
+    return _finalize_content(res, content, t0, tokens)
 
 
-def _finalize_content(res: dict, content: str, t0: float) -> dict:
+def _finalize_content(res: dict, content: str, t0: float, tokens: list[str]) -> dict:
     res["latency_s"] = round(time.monotonic() - t0, 2)
     text = re.sub(r"<think>.*?</think>", "", content or "", flags=re.DOTALL).strip()
-    if text.startswith(("Bridge Error", "Bridge Timeout")):
+    if text.lstrip(" [*#`").startswith(("Bridge Error", "Bridge Timeout")):
         res["category"] = "BRIDGE ERROR"
-        res["detail"] = clean_snippet(text)
+        res["detail"] = clean_snippet(text, tokens)
+        return res
+    if any(m in text.lower() for m in WAF_MARKERS):
+        res["category"] = "WAF/HTML"
+        res["detail"] = clean_snippet(text, tokens)
         return res
     if not text:
         res["category"] = "EMPTY REPLY"
@@ -273,23 +312,23 @@ def _finalize_content(res: dict, content: str, t0: float) -> dict:
         return res
     res["ok"] = True
     res["category"] = "OK"
-    res["detail"] = clean_snippet(text, 50)
+    res["detail"] = clean_snippet(text, tokens, 50)
     return res
 
 
 def render_markdown(results: list[dict], env_label: str) -> str:
     passed = sum(1 for r in results if r["ok"])
     lines = [
-        f"## Provider & Model Probe — {env_label}",
+        f"## Slot & Model Probe — {env_label}",
         f"**Passed:** {passed}/{len(results)}",
         "",
-        "| Role | Slot / Model | Host | Status | Latency | Detail |",
-        "| :--- | :--- | :--- | :--- | ---: | :--- |",
+        "| Role | Slot / Model | Status | Latency | Detail |",
+        "| :--- | :--- | :--- | ---: | :--- |",
     ]
     for r in results:
         icon = "PASS" if r["ok"] else "FAIL"
         lines.append(
-            f"| `{r['roles']}` | `{r['group']}/{r['name']}` | `{r['host']}` "
+            f"| `{r['roles']}` | `{r['group']}/{r['name']}` "
             f"| **{icon}** `{r['category']}` | {r['latency_s']:.2f}s | {r['detail']} |"
         )
     return "\n".join(lines) + "\n"
@@ -302,12 +341,11 @@ def render_comparison(local_rows: list[dict], cloud_rows: list[dict]) -> str:
     lines = [
         "## Local IP vs. GitHub Cloud IP Comparison",
         "",
-        "| Slot / Model | Host | Local IP | Cloud IP | Verdict |",
-        "| :--- | :--- | :--- | :--- | :--- |",
+        "| Slot / Model | Local IP | Cloud IP | Verdict |",
+        "| :--- | :--- | :--- | :--- |",
     ]
     for k in keys:
         lr, cr = lmap.get(k), cmap.get(k)
-        host = (lr or cr)["host"]
         name = (lr or cr)["name"]
         ltxt = f"{'PASS' if lr['ok'] else 'FAIL'} {lr['category']} ({lr['latency_s']}s)" if lr else "-"
         ctxt = f"{'PASS' if cr['ok'] else 'FAIL'} {cr['category']} ({cr['latency_s']}s)" if cr else "-"
@@ -322,7 +360,7 @@ def render_comparison(local_rows: list[dict], cloud_rows: list[dict]) -> str:
                 verdict = "REMOVE"
         else:
             verdict = "CHECK"
-        lines.append(f"| `{k[0]}/{name}` | `{host}` | {ltxt} | {ctxt} | **{verdict}** |")
+        lines.append(f"| `{k[0]}/{name}` | {ltxt} | {ctxt} | **{verdict}** |")
     return "\n".join(lines) + "\n"
 
 
@@ -335,14 +373,14 @@ def main():
     args = ap.parse_args()
 
     sdir = Path(args.secrets_dir) if args.secrets_dir else None
-    targets = load_targets(sdir)
+    targets, tokens = load_targets(sdir)
     if not targets:
         raise SystemExit("No models found in env vars or --secrets-dir.")
 
     sems = {t["group"]: threading.Semaphore(t["cap"]) for t in targets}
     results = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-        futs = [pool.submit(probe_one, t, sems[t["group"]], args.timeout) for t in targets]
+        futs = [pool.submit(probe_one, t, sems[t["group"]], args.timeout, tokens) for t in targets]
         for fut in futs:
             results.append(fut.result())
 
