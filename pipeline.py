@@ -19,6 +19,8 @@ from huggingface_hub import HfApi
 
 from router import ModelRouter
 
+JURY_FALLBACK_TAGS = ("p2/gpt-6.3-astra", "p2/gpt-6.1-sol")
+
 DOMAIN_TAXONOMY = [
     "DNS wire-format packet encoder & label compression",
     "HTTP/1.1 chunked transfer-encoding parser",
@@ -305,18 +307,34 @@ def build_jury_prompt(task: dict, candidate: dict, trace: str, allow_polish: boo
     )
 
 
-def process_single_task(idx: int, total: int, task: dict, workers: ModelRouter, jury: ModelRouter) -> dict | None:
+def _attempt_task(
+    idx: int,
+    total: int,
+    task: dict,
+    workers: ModelRouter,
+    jury: ModelRouter,
+    only_tags: tuple[str, ...] | None = None,
+    stage_label: str = "",
+) -> tuple[dict | None, bool, str]:
+    """
+    Runs one worker -> pytest (+1 repair) -> jury cycle.
+    Returns (verified_row_or_None, jury_rejected_bool, primary_worker_tag).
+    """
+    prefix = f"[{idx}/{total}]{f' [{stage_label}]' if stage_label else ''}"
     worker_prompt = (
         f"Domain: {task['domain']}\n"
         f"Target bug archetype: {task['bug_class']}\n"
         f"Specification:\n{task['atomic_brief']}"
     )
     try:
-        candidate, worker_name = workers.chat_json(WORKER_SYSTEM, worker_prompt, temperature=0.85)
+        candidate, worker_name = workers.chat_json(
+            WORKER_SYSTEM, worker_prompt, temperature=0.85, only_tags=only_tags
+        )
     except Exception as e:
-        print(f"[{idx}/{total}] Worker failed: {e}", flush=True)
-        return None
+        print(f"{prefix} Worker failed: {e}", flush=True)
+        return None, False, ""
 
+    primary_tag = worker_name.split("+", 1)[0].strip()
     ok, trace, feedback = double_gate_verify(candidate)
 
     if not ok:
@@ -330,20 +348,22 @@ def process_single_task(idx: int, total: int, task: dict, workers: ModelRouter, 
             f"Return ONLY the corrected full JSON."
         )
         try:
-            candidate, repair_worker = workers.chat_json(REPAIR_SYSTEM, repair_prompt, temperature=0.4)
+            candidate, repair_worker = workers.chat_json(
+                REPAIR_SYSTEM, repair_prompt, temperature=0.4, only_tags=only_tags
+            )
             worker_name = merge_model_names(worker_name, repair_worker, keep_slot=True)
             ok, trace, feedback = double_gate_verify(candidate)
         except Exception as e:
-            print(f"[{idx}/{total}] Repair failed ({worker_name}): {e}", flush=True)
-            return None
+            print(f"{prefix} Repair failed ({worker_name}): {e}", flush=True)
+            return None, False, primary_tag
 
     if not ok:
         metric = "gate1" if "Gate 1" in feedback else ("gate2" if "Gate 2" in feedback else "safety")
         _track_quality(worker_name, metric)
-        print(f"[{idx}/{total}] Rejected after repair ({worker_name}): {feedback.splitlines()[0]}", flush=True)
-        return None
+        print(f"{prefix} Rejected after repair ({worker_name}): {feedback.splitlines()[0]}", flush=True)
+        return None, False, primary_tag
 
-    is_astra = "p1/gpt-6.3-astra" in worker_name
+    is_astra = "gpt-6.3-astra" in worker_name
     jury_prompt = build_jury_prompt(task, candidate, trace, allow_polish=is_astra)
     try:
         verdict, jury_name, _ = jury.chat_json_with_meta(
@@ -353,13 +373,13 @@ def process_single_task(idx: int, total: int, task: dict, workers: ModelRouter, 
             chat_id=task.get("_chat_id"),
         )
     except Exception as e:
-        print(f"[{idx}/{total}] Jury failed: {e}", flush=True)
-        return None
+        print(f"{prefix} Jury failed: {e}", flush=True)
+        return None, False, primary_tag
 
     if verdict.get("injection_or_tampering_detected"):
         _track_quality(worker_name, "blocked")
-        print(f"[{idx}/{total}] BLOCKED by {jury_name} (tampering/injection suspected from {worker_name})", flush=True)
-        return None
+        print(f"{prefix} BLOCKED by {jury_name} (tampering/injection suspected from {worker_name})", flush=True)
+        return None, True, primary_tag
 
     try:
         score = int(verdict.get("score", 0))
@@ -386,7 +406,7 @@ def process_single_task(idx: int, total: int, task: dict, workers: ModelRouter, 
         else:
             p_short = p_err.splitlines()[0] if p_err else "unknown error"
             print(
-                f"[{idx}/{total}] Polish by {jury_name} failed pytest ({p_short}); "
+                f"{prefix} Polish by {jury_name} failed pytest ({p_short}); "
                 f"keeping original verdict (score={score})",
                 flush=True,
             )
@@ -394,36 +414,62 @@ def process_single_task(idx: int, total: int, task: dict, workers: ModelRouter, 
     if score < 4:
         _track_quality(worker_name, "dropped")
         print(
-            f"[{idx}/{total}] Dropped ({worker_name} -> {jury_name}, "
+            f"{prefix} Dropped ({worker_name} -> {jury_name}, "
             f"score={score}): {verdict.get('reason', 'no reason')}",
             flush=True,
         )
-        return None
+        return None, True, primary_tag
 
     _track_quality(worker_name, "polished" if used_polish else "kept")
     row_hash = hashlib.sha256((candidate["buggy_code"] + candidate["test_code"]).encode()).hexdigest()
     status_tag = "POLISHED+KEPT" if used_polish else "KEPT"
-    print(f"[{idx}/{total}] {status_tag} ({worker_name} -> {jury_name}, score={score})", flush=True)
-    return {
-        "id": row_hash[:16],
-        "domain": task["domain"],
-        "bug_class": task["bug_class"],
-        "problem_spec": candidate["problem_spec"],
-        "buggy_code": candidate["buggy_code"],
-        "test_code": candidate["test_code"],
-        "failure_traceback": trace,
-        "fixed_code": candidate["fixed_code"],
-        "bug_summary": ensure_bug_summary(
-            candidate.get("bug_summary", ""),
-            verdict.get("root_cause_reasoning", ""),
-            task["bug_class"],
-        ),
-        "root_cause_reasoning": verdict.get("root_cause_reasoning") or verdict.get("reason", ""),
-        "quality_score": score,
-        "generator_model": merge_model_names(worker_name),
-        "judge_model": merge_model_names(jury_name),
-        "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-    }
+    print(f"{prefix} {status_tag} ({worker_name} -> {jury_name}, score={score})", flush=True)
+    return (
+        {
+            "id": row_hash[:16],
+            "domain": task["domain"],
+            "bug_class": task["bug_class"],
+            "problem_spec": candidate["problem_spec"],
+            "buggy_code": candidate["buggy_code"],
+            "test_code": candidate["test_code"],
+            "failure_traceback": trace,
+            "fixed_code": candidate["fixed_code"],
+            "bug_summary": ensure_bug_summary(
+                candidate.get("bug_summary", ""),
+                verdict.get("root_cause_reasoning", ""),
+                task["bug_class"],
+            ),
+            "root_cause_reasoning": verdict.get("root_cause_reasoning") or verdict.get("reason", ""),
+            "quality_score": score,
+            "generator_model": merge_model_names(worker_name),
+            "judge_model": merge_model_names(jury_name),
+            "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        },
+        False,
+        primary_tag,
+    )
+
+
+def process_single_task(idx: int, total: int, task: dict, workers: ModelRouter, jury: ModelRouter) -> dict | None:
+    row, jury_rejected, first_tag = _attempt_task(idx, total, task, workers, jury)
+    if row is not None or not jury_rejected:
+        return row
+
+    used_tags = {first_tag} if first_tag else set()
+    for fb_tag in JURY_FALLBACK_TAGS:
+        if fb_tag in used_tags:
+            continue
+        used_tags.add(fb_tag)
+        print(f"[{idx}/{total}] Jury rejected {first_tag}; retrying on fallback {fb_tag}", flush=True)
+        fb_row, fb_rejected, _ = _attempt_task(
+            idx, total, task, workers, jury, only_tags=(fb_tag,), stage_label=f"fallback:{fb_tag}"
+        )
+        if fb_row is not None:
+            return fb_row
+        if not fb_rejected:
+            continue
+
+    return None
 
 
 def write_step_summary(run_start: float, planned: int, verified_rows: list[dict], planner, jury, workers):
@@ -445,9 +491,9 @@ def write_step_summary(run_start: float, planned: int, verified_rows: list[dict]
 
     lines += [
         "",
-        "### 2. Provider & Model Health (IP / Latency / Errors)",
-        "| Role | Slot / Model | Host | Calls | OK | Rate | Avg / Max | Benched | Errors | Last Error |",
-        "| :--- | :--- | :--- | ---: | ---: | ---: | :--- | :--- | :--- | :--- |",
+        "### 2. Slot & Model Health (Latency / Errors)",
+        "| Role | Slot / Model | Calls | OK | Rate | Avg / Max | Benched | Errors | Last Error |",
+        "| :--- | :--- | ---: | ---: | ---: | :--- | :--- | :--- | :--- |",
     ]
     all_rows = planner.report_rows("planner") + jury.report_rows("jury") + workers.report_rows("worker")
     for r in all_rows:
@@ -456,7 +502,7 @@ def write_step_summary(run_start: float, planned: int, verified_rows: list[dict]
         errs = ", ".join(f"{k}:{v}" for k, v in r["errors"].items()) or "-"
         bench = f"`{r['benched']}`" if r["benched"] else "-"
         lines.append(
-            f"| `{r['role']}` | `{r['tag']}` | `{r['host']}` | {r['calls']} | {r['ok']} | {rate} "
+            f"| `{r['role']}` | `{r['tag']}` | {r['calls']} | {r['ok']} | {rate} "
             f"| {lat} | {bench} | {errs} | {r['last_error'] or '-'} |"
         )
 
@@ -482,12 +528,11 @@ def main():
     planner = ModelRouter("TRUSTED_PLANNER_JSON", timeout=45.0, fallback=jury)
     workers = ModelRouter(
         "WORKERS_JSON",
-        timeout=100.0,
+        timeout=120.0,
         one_strike_bench=True,
-        bench_exempt_groups=("p1",),
+        group_strike_limits={"p1": 3, "p2": 3, "p3": 3},
     )
 
-    # Sample non-repeating (domain, bug_archetype) assignments across the whole batch
     rng = random.SystemRandom()
     domains_pool = DOMAIN_TAXONOMY[:]
     rng.shuffle(domains_pool)
@@ -569,7 +614,7 @@ def main():
         repo_type="dataset",
         commit_message=f"Add {len(verified_rows)} verified samples ({ts})",
     )
-    print(f"Uploaded data/{local_parquet} to https://huggingface.co/datasets/{repo_id}", flush=True)
+    print(f"Uploaded data/{local_parquet} to [https://huggingface.co/datasets/](https://huggingface.co/datasets/){repo_id}", flush=True)
 
 
 if __name__ == "__main__":
