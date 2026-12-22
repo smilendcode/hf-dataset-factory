@@ -222,7 +222,7 @@ def _call_responses_sse(entry: dict, system_prompt: str, user_prompt: str) -> st
                     if extracted:
                         final_text = extracted
                 elif etype in ("error", "response.failed"):
-                    raise _ResponsesHTTPError(500, "stream_error")
+                    raise _ResponsesHTTPError(500, json.dumps(ev)[:160])
 
             return "".join(deltas).strip() or final_text.strip()
 
@@ -231,7 +231,7 @@ class ModelRouter:
     """
     Priority-ordered waterfall router supporting /v1/chat/completions (sync or streaming)
     and /v1/responses SSE, with whole-group cooldowns, optional same-chat continuity,
-    and optional one-strike worker benching per run.
+    and configurable strike-based worker benching per run.
     """
 
     def __init__(
@@ -240,13 +240,15 @@ class ModelRouter:
         timeout: float = 90.0,
         fallback: "ModelRouter | None" = None,
         one_strike_bench: bool = False,
-        bench_exempt_groups: tuple[str, ...] = ("p1",),
+        bench_exempt_groups: tuple[str, ...] = (),
+        group_strike_limits: dict[str, int] | None = None,
     ):
         raw = os.environ.get(env_var, "").strip() or "[]"
         configs = json.loads(raw)
         self.fallback = fallback
         self.one_strike_bench = one_strike_bench
         self.bench_exempt_groups = set(bench_exempt_groups)
+        self.group_strike_limits = {k: max(1, int(v)) for k, v in (group_strike_limits or {}).items()}
         self._lock = threading.Lock()
         self.entries = []
         self._groups: dict[str, dict] = {}
@@ -312,6 +314,7 @@ class ModelRouter:
                         "extra_body": m.get("extra_body"),
                         "host": urlparse(base_url).netloc or base_url,
                         "bench_reason": "",
+                        "consec_server_errors": 0,
                         "stats": {
                             "calls": 0,
                             "ok": 0,
@@ -324,10 +327,32 @@ class ModelRouter:
                     }
                 )
 
-    def _maybe_bench(self, entry: dict, reason: str) -> bool:
+    def _maybe_bench(self, entry: dict, reason: str, is_server_error: bool = True) -> bool:
+        gname = entry["group"]["name"]
+        if gname in self.group_strike_limits:
+            if not is_server_error:
+                return False
+            limit = self.group_strike_limits[gname]
+            with self._lock:
+                entry["consec_server_errors"] += 1
+                strikes = entry["consec_server_errors"]
+                if strikes < limit:
+                    return False
+                already = entry["benched"]
+                entry["benched"] = True
+                entry["bench_reason"] = f"{reason} ({strikes}x)"
+                entry["cooldown_until"] = time.monotonic() + 86400.0
+            if not already:
+                tag = f"{gname}/{entry['name']}"
+                print(
+                    f"  [router-bench] {tag} disabled for rest of run ({reason}, {strikes}/{limit} server errors)",
+                    flush=True,
+                )
+            return True
+
         if not self.one_strike_bench:
             return False
-        if entry["group"]["name"] in self.bench_exempt_groups:
+        if gname in self.bench_exempt_groups:
             return False
         with self._lock:
             already = entry["benched"]
@@ -335,11 +360,16 @@ class ModelRouter:
             entry["bench_reason"] = reason
             entry["cooldown_until"] = time.monotonic() + 86400.0
         if not already:
-            tag = f"{entry['group']['name']}/{entry['name']}"
+            tag = f"{gname}/{entry['name']}"
             print(f"  [router-bench] {tag} disabled for rest of run ({reason})", flush=True)
         return True
 
-    def _acquire(self, tried_ids: set[int], prefer_chat_id: bool = False):
+    def _acquire(
+        self,
+        tried_ids: set[int],
+        prefer_chat_id: bool = False,
+        only_tags: tuple[str, ...] | None = None,
+    ):
         wait_limit = 240.0 if (prefer_chat_id or self.one_strike_bench) else 60.0
         deadline = time.monotonic() + wait_limit
         while True:
@@ -348,6 +378,14 @@ class ModelRouter:
                 candidates = [
                     e for e in self.entries if id(e) not in tried_ids and not e["benched"]
                 ]
+                if only_tags is not None:
+                    order_map = {t: i for i, t in enumerate(only_tags)}
+                    candidates = [
+                        e
+                        for e in candidates
+                        if f"{e['group']['name']}/{e['name']}" in order_map
+                    ]
+                    candidates.sort(key=lambda e: order_map[f"{e['group']['name']}/{e['name']}"])
                 if not candidates:
                     return None, 0.0
 
@@ -415,6 +453,7 @@ class ModelRouter:
             st["calls"] += 1
             st["max_latency"] = max(st["max_latency"], dt)
             if ok:
+                entry["consec_server_errors"] = 0
                 st["ok"] += 1
                 st["ok_latencies"].append(dt)
             else:
@@ -453,8 +492,11 @@ class ModelRouter:
         user_prompt: str,
         temperature: float = 0.7,
         chat_id: str | None = None,
+        only_tags: tuple[str, ...] | None = None,
     ) -> tuple[dict, str]:
-        data, tag, _ = self.chat_json_with_meta(system_prompt, user_prompt, temperature, chat_id=chat_id)
+        data, tag, _ = self.chat_json_with_meta(
+            system_prompt, user_prompt, temperature, chat_id=chat_id, only_tags=only_tags
+        )
         return data, tag
 
     def chat_json_with_meta(
@@ -463,18 +505,19 @@ class ModelRouter:
         user_prompt: str,
         temperature: float = 0.7,
         chat_id: str | None = None,
+        only_tags: tuple[str, ...] | None = None,
     ) -> tuple[dict, str, str | None]:
         if not self.entries:
-            if self.fallback:
+            if self.fallback and only_tags is None:
                 return self.fallback.chat_json_with_meta(system_prompt, user_prompt, temperature, chat_id=chat_id)
             raise RuntimeError("No providers configured.")
 
         tried: set[int] = set()
         errors: list[str] = []
-        max_tries = min(len(self.entries), 6)
+        max_tries = len(only_tags) if only_tags is not None else min(len(self.entries), 12)
 
         for _ in range(max_tries):
-            entry, wait = self._acquire(tried, prefer_chat_id=bool(chat_id))
+            entry, wait = self._acquire(tried, prefer_chat_id=bool(chat_id), only_tags=only_tags)
             if entry is None:
                 break
             tried.add(id(entry))
@@ -556,8 +599,8 @@ class ModelRouter:
                         content = choices[0].message.content or ""
 
                 stripped = (content or "").strip()
-                if stripped.startswith(("Bridge Error", "Bridge Timeout")):
-                    raise _BridgeError(stripped[:120])
+                if stripped.lstrip(" [*#`").startswith(("Bridge Error", "Bridge Timeout")):
+                    raise _BridgeError(stripped[:140])
 
                 parsed = _extract_json(content)
                 self._record(entry, True, time.monotonic() - t0)
@@ -648,13 +691,14 @@ class ModelRouter:
                     detail = str(e)
                     msg = f"{tag}:{type(e).__name__}"
                 self._record(entry, False, time.monotonic() - t0, type(e).__name__, detail)
-                if not self._maybe_bench(entry, type(e).__name__):
+                is_srv = not isinstance(e, json.JSONDecodeError)
+                if not self._maybe_bench(entry, type(e).__name__, is_server_error=is_srv):
                     entry["cooldown_until"] = time.monotonic() + 25.0
                 print(f"  [router-skip] {msg}", flush=True)
                 errors.append(msg)
             finally:
                 self._release(entry)
 
-        if self.fallback:
+        if self.fallback and only_tags is None:
             return self.fallback.chat_json_with_meta(system_prompt, user_prompt, temperature, chat_id=chat_id)
         raise RuntimeError(" | ".join(errors[-5:]) or "All worker slots busy or cooling down")
