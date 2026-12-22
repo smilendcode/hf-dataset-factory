@@ -9,6 +9,7 @@ import random
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -140,6 +141,15 @@ BANNED_CALLS = {"eval", "exec", "compile", "__import__"}
 BANNED_OS_ATTRS = {
     "system", "popen", "environ", "getenv", "fork", "kill", "remove", "unlink", "rmdir"
 }
+
+_QUALITY_LOCK = threading.Lock()
+_WORKER_QUALITY: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
+
+
+def _track_quality(worker_tag: str, metric: str):
+    key = worker_tag.split("+", 1)[0].strip() or "unknown"
+    with _QUALITY_LOCK:
+        _WORKER_QUALITY[key][metric] += 1
 
 
 def merge_model_names(*names: str, keep_slot: bool = False) -> str:
@@ -328,6 +338,8 @@ def process_single_task(idx: int, total: int, task: dict, workers: ModelRouter, 
             return None
 
     if not ok:
+        metric = "gate1" if "Gate 1" in feedback else ("gate2" if "Gate 2" in feedback else "safety")
+        _track_quality(worker_name, metric)
         print(f"[{idx}/{total}] Rejected after repair ({worker_name}): {feedback.splitlines()[0]}", flush=True)
         return None
 
@@ -345,6 +357,7 @@ def process_single_task(idx: int, total: int, task: dict, workers: ModelRouter, 
         return None
 
     if verdict.get("injection_or_tampering_detected"):
+        _track_quality(worker_name, "blocked")
         print(f"[{idx}/{total}] BLOCKED by {jury_name} (tampering/injection suspected from {worker_name})", flush=True)
         return None
 
@@ -379,6 +392,7 @@ def process_single_task(idx: int, total: int, task: dict, workers: ModelRouter, 
             )
 
     if score < 4:
+        _track_quality(worker_name, "dropped")
         print(
             f"[{idx}/{total}] Dropped ({worker_name} -> {jury_name}, "
             f"score={score}): {verdict.get('reason', 'no reason')}",
@@ -386,6 +400,7 @@ def process_single_task(idx: int, total: int, task: dict, workers: ModelRouter, 
         )
         return None
 
+    _track_quality(worker_name, "polished" if used_polish else "kept")
     row_hash = hashlib.sha256((candidate["buggy_code"] + candidate["test_code"]).encode()).hexdigest()
     status_tag = "POLISHED+KEPT" if used_polish else "KEPT"
     print(f"[{idx}/{total}] {status_tag} ({worker_name} -> {jury_name}, score={score})", flush=True)
@@ -411,7 +426,50 @@ def process_single_task(idx: int, total: int, task: dict, workers: ModelRouter, 
     }
 
 
+def write_step_summary(run_start: float, planned: int, verified_rows: list[dict], planner, jury, workers):
+    elapsed_m = (time.monotonic() - run_start) / 60.0
+    lines = [
+        "## Harvest Run Report",
+        f"**Accepted:** {len(verified_rows)}/{planned} | **Duration:** {elapsed_m:.1f}m",
+        "",
+        "### 1. Worker Quality Scorecard",
+        "| Primary Worker | Kept | Polished+Kept | Jury Dropped | Jury Blocked | Gate 1 Fail | Gate 2 Fail | Safety/Syntax |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    with _QUALITY_LOCK:
+        for w, c in sorted(_WORKER_QUALITY.items()):
+            lines.append(
+                f"| `{w}` | {c['kept']} | {c['polished']} | {c['dropped']} | {c['blocked']} "
+                f"| {c['gate1']} | {c['gate2']} | {c['safety']} |"
+            )
+
+    lines += [
+        "",
+        "### 2. Provider & Model Health (IP / Latency / Errors)",
+        "| Role | Slot / Model | Host | Calls | OK | Rate | Avg / Max | Benched | Errors | Last Error |",
+        "| :--- | :--- | :--- | ---: | ---: | ---: | :--- | :--- | :--- | :--- |",
+    ]
+    all_rows = planner.report_rows("planner") + jury.report_rows("jury") + workers.report_rows("worker")
+    for r in all_rows:
+        rate = f"{(100.0 * r['ok'] / r['calls']):.0f}%" if r["calls"] else "-"
+        lat = f"{r['avg_s']:.1f}s / {r['max_s']:.1f}s" if r["calls"] else "-"
+        errs = ", ".join(f"{k}:{v}" for k, v in r["errors"].items()) or "-"
+        bench = f"`{r['benched']}`" if r["benched"] else "-"
+        lines.append(
+            f"| `{r['role']}` | `{r['tag']}` | `{r['host']}` | {r['calls']} | {r['ok']} | {rate} "
+            f"| {lat} | {bench} | {errs} | {r['last_error'] or '-'} |"
+        )
+
+    md = "\n".join(lines) + "\n"
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary_path:
+        with open(summary_path, "a", encoding="utf-8") as fh:
+            fh.write(md)
+    print("\n" + md, flush=True)
+
+
 def main():
+    run_start = time.monotonic()
     batch_size = int(os.environ.get("BATCH_SIZE", "25"))
     concurrency = int(os.environ.get("CONCURRENCY", "6"))
     plan_chunk = int(os.environ.get("PLAN_CHUNK_SIZE", "5"))
@@ -494,6 +552,7 @@ def main():
 
     worker_counts = collections.Counter(r["generator_model"] for r in verified_rows)
     print(f"Summary: {len(verified_rows)}/{len(tasks)} verified & accepted. By model: {dict(worker_counts)}", flush=True)
+    write_step_summary(run_start, len(tasks), verified_rows, planner, jury, workers)
     if not verified_rows:
         return
 
@@ -510,7 +569,7 @@ def main():
         repo_type="dataset",
         commit_message=f"Add {len(verified_rows)} verified samples ({ts})",
     )
-    print(f"Uploaded data/{local_parquet} to [https://huggingface.co/datasets/](https://huggingface.co/datasets/){repo_id}", flush=True)
+    print(f"Uploaded data/{local_parquet} to https://huggingface.co/datasets/{repo_id}", flush=True)
 
 
 if __name__ == "__main__":
