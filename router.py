@@ -14,6 +14,12 @@ from openai import (
     APITimeoutError,
 )
 
+_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_GENERIC_LABELS = {
+    "api", "sub", "www", "inference", "integrate", "free", "cloud", "prod", "app", "gateway",
+}
+
 
 class _ResponsesHTTPError(Exception):
     def __init__(self, status_code: int, body: str):
@@ -24,6 +30,28 @@ class _ResponsesHTTPError(Exception):
 
 class _BridgeError(Exception):
     pass
+
+
+def _collect_private_tokens(base_url: str) -> list[str]:
+    host = (urlparse(base_url).netloc or "").split(":")[0].lower().strip()
+    if not host or host in ("localhost", "127.0.0.1", "::1"):
+        return []
+    tokens = {host}
+    parts = host.split(".")
+    if len(parts) >= 2:
+        tokens.add(".".join(parts[-2:]))
+        for p in parts[:-1]:
+            if len(p) >= 4 and p not in _GENERIC_LABELS:
+                tokens.add(p)
+    return sorted(tokens, key=len, reverse=True)
+
+
+def _scrub_private(text: str, tokens: list[str]) -> str:
+    s = _URL_RE.sub("[url]", text or "")
+    s = _IP_RE.sub("[ip]", s)
+    for tok in tokens:
+        s = re.sub(re.escape(tok), "[redacted]", s, flags=re.IGNORECASE)
+    return s
 
 
 def _classify_http(status_code: int, body: str) -> str:
@@ -40,9 +68,7 @@ def _classify_http(status_code: int, body: str) -> str:
 
 def _sanitize_json_candidate(raw: str) -> str:
     s = raw.replace("\ufeff", "").replace("\u00a0", " ").strip()
-    # Remove trailing commas before } or ]
     s = re.sub(r",\s*([}\]])", r"\1", s)
-    # Escape stray backslashes (e.g. \d, \s, \., \') while preserving valid JSON escapes
     s = re.sub(
         r'\\(["\\/bfnrt]|u[0-9a-fA-F]{4})|\\',
         lambda m: m.group(0) if m.group(1) else r"\\",
@@ -73,7 +99,6 @@ def _extract_json(text: str) -> dict:
 
     expected = {"tasks", "injection_or_tampering_detected", "buggy_code", "fixed_code", "score"}
 
-    # 1. Check closed ```json / ``` blocks (last first)
     fences = re.findall(r"```(?:json)?\s*\n(.*?)```", cleaned, flags=re.DOTALL | re.IGNORECASE)
     fence_objs = []
     for block in reversed(fences):
@@ -85,19 +110,16 @@ def _extract_json(text: str) -> dict:
     if fence_objs:
         return fence_objs[0]
 
-    # 2. Handle an unclosed leading ```json fence
     if cleaned.startswith("```"):
         unfenced = re.sub(r"^```(?:json)?\s*\n?", "", cleaned, flags=re.IGNORECASE).strip()
         obj = _try_parse_dict(unfenced)
         if obj is not None:
             return obj
 
-    # 3. Direct parse of full response
     obj = _try_parse_dict(cleaned)
     if obj is not None:
         return obj
 
-    # 4. Scan for top-level JSON objects ignoring surrounding prose
     candidates = []
     for source, strict in (
         (cleaned, True),
@@ -128,7 +150,6 @@ def _extract_json(text: str) -> dict:
                 return cand
         return max(candidates, key=lambda d: len(json.dumps(d)))
 
-    # 5. Final slice attempt so json.loads raises an accurate JSONDecodeError reason
     start = cleaned.find("{")
     end = cleaned.rfind("}")
     if start != -1 and end > start:
@@ -180,6 +201,9 @@ def _call_responses_sse(entry: dict, system_prompt: str, user_prompt: str) -> st
         "store": False,
         "stream": True,
     }
+    if entry.get("reasoning_effort"):
+        payload["reasoning"] = {"effort": entry["reasoning_effort"]}
+
     deadline = time.monotonic() + entry["timeout"]
     http_timeout = httpx.Timeout(
         connect=20.0,
@@ -189,13 +213,16 @@ def _call_responses_sse(entry: dict, system_prompt: str, user_prompt: str) -> st
     )
     with httpx.Client(timeout=http_timeout, follow_redirects=True) as client:
         with client.stream("POST", url, headers=headers, json=payload) as resp:
-            if resp.status_code >= 400:
+            ctype = (resp.headers.get("content-type") or "").lower()
+            if resp.status_code >= 400 or "text/html" in ctype:
                 body = resp.read().decode("utf-8", errors="replace")[:160]
                 raise _ResponsesHTTPError(resp.status_code, body)
 
-            ctype = resp.headers.get("content-type", "")
             if "text/event-stream" not in ctype:
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                raw_body = resp.read().decode("utf-8", errors="replace")
+                if any(m in raw_body.lower() for m in ("<!doctype html", "<html", "just a moment", "cloudflare")):
+                    raise _ResponsesHTTPError(resp.status_code, raw_body[:160])
+                data = json.loads(raw_body)
                 return _extract_responses_text(data)
 
             deltas = []
@@ -252,6 +279,7 @@ class ModelRouter:
         self._lock = threading.Lock()
         self.entries = []
         self._groups: dict[str, dict] = {}
+        self._private_tokens: set[str] = set()
 
         for idx, cfg in enumerate(configs):
             base_url = cfg["base_url"].strip()
@@ -259,6 +287,7 @@ class ModelRouter:
             extra_headers = cfg.get("extra_headers") or {}
             prov_timeout = float(cfg.get("timeout", timeout))
             api_mode = cfg.get("api", "chat")
+            self._private_tokens.update(_collect_private_tokens(base_url))
 
             group_name = cfg.get("provider_group") or f"g{idx}"
             group_cap = max(1, int(cfg.get("provider_max_inflight", 99)))
@@ -312,7 +341,6 @@ class ModelRouter:
                         "reasoning_effort": m.get("reasoning_effort"),
                         "max_tokens": m.get("max_tokens"),
                         "extra_body": m.get("extra_body"),
-                        "host": urlparse(base_url).netloc or base_url,
                         "bench_reason": "",
                         "consec_server_errors": 0,
                         "stats": {
@@ -326,6 +354,11 @@ class ModelRouter:
                         },
                     }
                 )
+
+        self._sorted_private_tokens = sorted(self._private_tokens, key=len, reverse=True)
+
+    def _scrub(self, text: str) -> str:
+        return _scrub_private(text, self._sorted_private_tokens)
 
     def _maybe_bench(self, entry: dict, reason: str, is_server_error: bool = True) -> bool:
         gname = entry["group"]["name"]
@@ -370,7 +403,7 @@ class ModelRouter:
         prefer_chat_id: bool = False,
         only_tags: tuple[str, ...] | None = None,
     ):
-        wait_limit = 240.0 if (prefer_chat_id or self.one_strike_bench) else 60.0
+        wait_limit = 240.0 if (prefer_chat_id or self.one_strike_bench or only_tags) else 60.0
         deadline = time.monotonic() + wait_limit
         while True:
             with self._lock:
@@ -448,6 +481,7 @@ class ModelRouter:
             entry["group"]["inflight"] = max(0, entry["group"]["inflight"] - 1)
 
     def _record(self, entry: dict, ok: bool, dt: float, err_key: str = "", detail: str = ""):
+        clean_detail = re.sub(r"\s+", " ", self._scrub(detail)).strip()[:100].replace("|", "/") if detail else ""
         with self._lock:
             st = entry["stats"]
             st["calls"] += 1
@@ -460,8 +494,8 @@ class ModelRouter:
                 st["fails"] += 1
                 if err_key:
                     st["errors"][err_key] = st["errors"].get(err_key, 0) + 1
-                if detail:
-                    st["last_error"] = re.sub(r"\s+", " ", detail).strip()[:100].replace("|", "/")
+                if clean_detail:
+                    st["last_error"] = clean_detail
 
     def report_rows(self, role: str) -> list[dict]:
         rows = []
@@ -473,7 +507,6 @@ class ModelRouter:
                     {
                         "role": role,
                         "tag": f"{e['group']['name']}/{e['name']}",
-                        "host": e["host"],
                         "calls": st["calls"],
                         "ok": st["ok"],
                         "fails": st["fails"],
@@ -510,7 +543,7 @@ class ModelRouter:
         if not self.entries:
             if self.fallback and only_tags is None:
                 return self.fallback.chat_json_with_meta(system_prompt, user_prompt, temperature, chat_id=chat_id)
-            raise RuntimeError("No providers configured.")
+            raise RuntimeError("No slots configured.")
 
         tried: set[int] = set()
         errors: list[str] = []
@@ -607,11 +640,12 @@ class ModelRouter:
                 return parsed, tag, returned_chat_id
 
             except _BridgeError as e:
-                self._record(entry, False, time.monotonic() - t0, "BridgeError", str(e))
+                safe_e = self._scrub(str(e))
+                self._record(entry, False, time.monotonic() - t0, "BridgeError", safe_e)
                 entry["group"]["cooldown_until"] = time.monotonic() + (
-                    60.0 if "Timeout" in str(e) else 90.0
+                    60.0 if "Timeout" in safe_e else 90.0
                 )
-                msg = f"{tag}:BridgeError ({e})"
+                msg = f"{tag}:BridgeError ({safe_e})"
                 print(f"  [router-skip] {msg}", flush=True)
                 errors.append(msg)
             except _ResponsesHTTPError as e:
@@ -678,7 +712,7 @@ class ModelRouter:
                 errors.append(msg)
             except Exception as e:
                 if isinstance(e, json.JSONDecodeError):
-                    flat = re.sub(r"\s+", " ", (content or "")).strip()
+                    flat = re.sub(r"\s+", " ", self._scrub(content or "")).strip()
                     if not flat:
                         preview = "<empty>"
                     elif len(flat) <= 160:
@@ -688,7 +722,7 @@ class ModelRouter:
                     detail = f"{e.msg} | {preview}"
                     msg = f"{tag}:JSONDecodeError ({detail})"
                 else:
-                    detail = str(e)
+                    detail = self._scrub(str(e))
                     msg = f"{tag}:{type(e).__name__}"
                 self._record(entry, False, time.monotonic() - t0, type(e).__name__, detail)
                 is_srv = not isinstance(e, json.JSONDecodeError)
