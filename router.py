@@ -21,53 +21,86 @@ class _ResponsesHTTPError(Exception):
         self.body = body
 
 
+class _BridgeError(Exception):
+    pass
+
+
+def _sanitize_json_candidate(raw: str) -> str:
+    s = raw.replace("\ufeff", "").replace("\u00a0", " ").strip()
+    # Remove trailing commas before } or ]
+    s = re.sub(r",\s*([}\]])", r"\1", s)
+    # Escape stray backslashes (e.g. \d, \s, \., \') while preserving valid JSON escapes
+    s = re.sub(
+        r'\\(["\\/bfnrt]|u[0-9a-fA-F]{4})|\\',
+        lambda m: m.group(0) if m.group(1) else r"\\",
+        s,
+    )
+    return s
+
+
+def _try_parse_dict(raw: str) -> dict | None:
+    for candidate, strict in (
+        (raw, True),
+        (raw, False),
+        (_sanitize_json_candidate(raw), False),
+    ):
+        try:
+            obj = json.loads(candidate, strict=strict)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+    return None
+
+
 def _extract_json(text: str) -> dict:
     cleaned = re.sub(r"<think>.*?</think>", "", text or "", flags=re.DOTALL).strip()
     if not cleaned:
         raise json.JSONDecodeError("Empty response", "", 0)
 
-    expected = {"tasks", "buggy_code", "fixed_code", "injection_or_tampering_detected", "score", "keep"}
+    expected = {"tasks", "injection_or_tampering_detected", "buggy_code", "fixed_code", "score"}
 
-    # 1. Check fenced ```json or ``` blocks (last first)
+    # 1. Check closed ```json / ``` blocks (last first)
     fences = re.findall(r"```(?:json)?\s*\n(.*?)```", cleaned, flags=re.DOTALL | re.IGNORECASE)
     fence_objs = []
     for block in reversed(fences):
-        block = block.strip()
-        for strict in (True, False):
-            try:
-                obj = json.loads(block, strict=strict)
-                if isinstance(obj, dict):
-                    if expected.intersection(obj.keys()):
-                        return obj
-                    fence_objs.append(obj)
-                    break
-            except json.JSONDecodeError:
-                pass
+        obj = _try_parse_dict(block.strip())
+        if obj is not None:
+            if expected.intersection(obj.keys()):
+                return obj
+            fence_objs.append(obj)
     if fence_objs:
         return fence_objs[0]
 
-    # 2. Try direct parse of full response
-    for strict in (True, False):
-        try:
-            obj = json.loads(cleaned, strict=strict)
-            if isinstance(obj, dict):
-                return obj
-        except json.JSONDecodeError:
-            pass
+    # 2. Handle an unclosed leading ```json fence
+    if cleaned.startswith("```"):
+        unfenced = re.sub(r"^```(?:json)?\s*\n?", "", cleaned, flags=re.IGNORECASE).strip()
+        obj = _try_parse_dict(unfenced)
+        if obj is not None:
+            return obj
 
-    # 3. Scan for top-level JSON objects while ignoring surrounding prose
+    # 3. Direct parse of full response
+    obj = _try_parse_dict(cleaned)
+    if obj is not None:
+        return obj
+
+    # 4. Scan for top-level JSON objects ignoring surrounding prose
     candidates = []
-    for strict in (True, False):
+    for source, strict in (
+        (cleaned, True),
+        (cleaned, False),
+        (_sanitize_json_candidate(cleaned), False),
+    ):
         decoder = json.JSONDecoder(strict=strict)
         pos = 0
-        while pos < len(cleaned):
-            idx = cleaned.find("{", pos)
+        while pos < len(source):
+            idx = source.find("{", pos)
             if idx == -1:
                 break
             try:
-                obj, end_idx = decoder.raw_decode(cleaned, idx)
-                if isinstance(obj, dict):
-                    candidates.append(obj)
+                parsed, end_idx = decoder.raw_decode(source, idx)
+                if isinstance(parsed, dict):
+                    candidates.append(parsed)
                     pos = end_idx
                     continue
             except json.JSONDecodeError:
@@ -77,18 +110,19 @@ def _extract_json(text: str) -> dict:
             break
 
     if candidates:
-        for obj in reversed(candidates):
-            if expected.intersection(obj.keys()):
-                return obj
+        for cand in reversed(candidates):
+            if expected.intersection(cand.keys()):
+                return cand
         return max(candidates, key=lambda d: len(json.dumps(d)))
 
-    # 4. Final fallback slice
+    # 5. Final slice attempt so json.loads raises an accurate JSONDecodeError reason
     start = cleaned.find("{")
     end = cleaned.rfind("}")
     if start != -1 and end > start:
-        obj = json.loads(cleaned[start : end + 1], strict=False)
-        if isinstance(obj, dict):
-            return obj
+        sliced = _sanitize_json_candidate(cleaned[start : end + 1])
+        parsed = json.loads(sliced, strict=False)
+        if isinstance(parsed, dict):
+            return parsed
 
     raise json.JSONDecodeError("No valid JSON object found", cleaned[:120], 0)
 
@@ -183,13 +217,23 @@ def _call_responses_sse(entry: dict, system_prompt: str, user_prompt: str) -> st
 class ModelRouter:
     """
     Priority-ordered waterfall router supporting /v1/chat/completions (sync or streaming)
-    and /v1/responses SSE, with whole-group cooldowns and optional same-chat continuity.
+    and /v1/responses SSE, with whole-group cooldowns, optional same-chat continuity,
+    and optional one-strike worker benching per run.
     """
 
-    def __init__(self, env_var: str, timeout: float = 90.0, fallback: "ModelRouter | None" = None):
+    def __init__(
+        self,
+        env_var: str,
+        timeout: float = 90.0,
+        fallback: "ModelRouter | None" = None,
+        one_strike_bench: bool = False,
+        bench_exempt_groups: tuple[str, ...] = ("p1",),
+    ):
         raw = os.environ.get(env_var, "").strip() or "[]"
         configs = json.loads(raw)
         self.fallback = fallback
+        self.one_strike_bench = one_strike_bench
+        self.bench_exempt_groups = set(bench_exempt_groups)
         self._lock = threading.Lock()
         self.entries = []
         self._groups: dict[str, dict] = {}
@@ -246,6 +290,7 @@ class ModelRouter:
                         "max_inflight": max(1, int(m.get("max_inflight", group_cap))),
                         "inflight": 0,
                         "cooldown_until": 0.0,
+                        "benched": False,
                         "supports_json_mode": True,
                         "supports_chat_id": bool(m.get("supports_chat_id", cfg.get("supports_chat_id", False))),
                         "stream": m_stream,
@@ -255,13 +300,29 @@ class ModelRouter:
                     }
                 )
 
+    def _maybe_bench(self, entry: dict, reason: str) -> bool:
+        if not self.one_strike_bench:
+            return False
+        if entry["group"]["name"] in self.bench_exempt_groups:
+            return False
+        with self._lock:
+            already = entry["benched"]
+            entry["benched"] = True
+            entry["cooldown_until"] = time.monotonic() + 86400.0
+        if not already:
+            tag = f"{entry['group']['name']}/{entry['name']}"
+            print(f"  [router-bench] {tag} disabled for rest of run ({reason})", flush=True)
+        return True
+
     def _acquire(self, tried_ids: set[int], prefer_chat_id: bool = False):
-        wait_limit = 240.0 if prefer_chat_id else 60.0
+        wait_limit = 240.0 if (prefer_chat_id or self.one_strike_bench) else 60.0
         deadline = time.monotonic() + wait_limit
         while True:
             with self._lock:
                 now = time.monotonic()
-                candidates = [e for e in self.entries if id(e) not in tried_ids]
+                candidates = [
+                    e for e in self.entries if id(e) not in tried_ids and not e["benched"]
+                ]
                 if not candidates:
                     return None, 0.0
 
@@ -430,55 +491,78 @@ class ModelRouter:
                             raise ValueError("Empty choices in response")
                         content = choices[0].message.content or ""
 
+                stripped = (content or "").strip()
+                if stripped.startswith(("Bridge Error", "Bridge Timeout")):
+                    raise _BridgeError(stripped[:120])
+
                 return _extract_json(content), tag, returned_chat_id
 
+            except _BridgeError as e:
+                entry["group"]["cooldown_until"] = time.monotonic() + (
+                    60.0 if "Timeout" in str(e) else 90.0
+                )
+                msg = f"{tag}:BridgeError ({e})"
+                print(f"  [router-skip] {msg}", flush=True)
+                errors.append(msg)
             except _ResponsesHTTPError as e:
-                body_lower = e.body.lower()
-                if e.status_code == 403 and "region" in body_lower:
-                    entry["group"]["cooldown_until"] = time.monotonic() + 3600.0
-                elif e.status_code in (401, 403, 404):
-                    entry["cooldown_until"] = time.monotonic() + 600.0
-                elif e.status_code in (500, 502, 503, 504):
-                    entry["group"]["cooldown_until"] = time.monotonic() + 180.0
-                elif e.status_code == 429:
-                    entry["cooldown_until"] = time.monotonic() + 60.0
-                elif e.status_code == 400 and "concurren" in body_lower:
-                    entry["group"]["cooldown_until"] = time.monotonic() + 20.0
-                else:
-                    entry["cooldown_until"] = time.monotonic() + 45.0
+                if not self._maybe_bench(entry, f"HTTP-{e.status_code}"):
+                    body_lower = e.body.lower()
+                    if e.status_code == 403 and "region" in body_lower:
+                        entry["group"]["cooldown_until"] = time.monotonic() + 3600.0
+                    elif e.status_code in (401, 403, 404):
+                        entry["cooldown_until"] = time.monotonic() + 600.0
+                    elif e.status_code in (500, 502, 503, 504):
+                        entry["group"]["cooldown_until"] = time.monotonic() + 180.0
+                    elif e.status_code == 429:
+                        entry["cooldown_until"] = time.monotonic() + 60.0
+                    elif e.status_code == 400 and "concurren" in body_lower:
+                        entry["group"]["cooldown_until"] = time.monotonic() + 20.0
+                    else:
+                        entry["cooldown_until"] = time.monotonic() + 45.0
                 msg = f"{tag}:HTTP-{e.status_code}"
                 print(f"  [router-skip] {msg}", flush=True)
                 errors.append(msg)
             except RateLimitError:
-                entry["cooldown_until"] = time.monotonic() + 60.0
+                if not self._maybe_bench(entry, "429"):
+                    entry["cooldown_until"] = time.monotonic() + 60.0
                 msg = f"{tag}:429"
                 print(f"  [router-skip] {msg}", flush=True)
                 errors.append(msg)
             except APIStatusError as e:
-                if e.status_code in (500, 502, 503, 504):
-                    entry["group"]["cooldown_until"] = time.monotonic() + 180.0
-                elif e.status_code in (401, 403, 404):
-                    entry["cooldown_until"] = time.monotonic() + 600.0
-                else:
-                    entry["cooldown_until"] = time.monotonic() + 35.0
+                if not self._maybe_bench(entry, f"HTTP-{e.status_code}"):
+                    if e.status_code in (500, 502, 503, 504):
+                        entry["group"]["cooldown_until"] = time.monotonic() + 180.0
+                    elif e.status_code in (401, 403, 404):
+                        entry["cooldown_until"] = time.monotonic() + 600.0
+                    else:
+                        entry["cooldown_until"] = time.monotonic() + 35.0
                 msg = f"{tag}:HTTP-{e.status_code}"
                 print(f"  [router-skip] {msg}", flush=True)
                 errors.append(msg)
             except (APITimeoutError, httpx.TimeoutException):
-                entry["group"]["cooldown_until"] = time.monotonic() + 120.0
+                if not self._maybe_bench(entry, "Timeout"):
+                    entry["group"]["cooldown_until"] = time.monotonic() + 120.0
                 msg = f"{tag}:Timeout"
                 print(f"  [router-skip] {msg}", flush=True)
                 errors.append(msg)
             except (APIConnectionError, httpx.ConnectError):
-                entry["group"]["cooldown_until"] = time.monotonic() + 120.0
+                if not self._maybe_bench(entry, "ConnError"):
+                    entry["group"]["cooldown_until"] = time.monotonic() + 120.0
                 msg = f"{tag}:ConnError"
                 print(f"  [router-skip] {msg}", flush=True)
                 errors.append(msg)
             except Exception as e:
-                entry["cooldown_until"] = time.monotonic() + 25.0
+                if not self._maybe_bench(entry, type(e).__name__):
+                    entry["cooldown_until"] = time.monotonic() + 25.0
                 if isinstance(e, json.JSONDecodeError):
-                    preview = re.sub(r"\s+", " ", (content or "")).strip()[:120] or "<empty>"
-                    msg = f"{tag}:JSONDecodeError ({preview})"
+                    flat = re.sub(r"\s+", " ", (content or "")).strip()
+                    if not flat:
+                        preview = "<empty>"
+                    elif len(flat) <= 160:
+                        preview = flat
+                    else:
+                        preview = f"{flat[:80]} ... {flat[-80:]}"
+                    msg = f"{tag}:JSONDecodeError ({e.msg} | {preview})"
                 else:
                     msg = f"{tag}:{type(e).__name__}"
                 print(f"  [router-skip] {msg}", flush=True)
