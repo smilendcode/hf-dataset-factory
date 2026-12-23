@@ -207,7 +207,7 @@ def _call_responses_sse(entry: dict, system_prompt: str, user_prompt: str) -> st
     deadline = time.monotonic() + entry["timeout"]
     http_timeout = httpx.Timeout(
         connect=20.0,
-        read=min(entry["timeout"], 150.0),
+        read=min(entry["timeout"], 160.0),
         write=30.0,
         pool=20.0,
     )
@@ -215,13 +215,13 @@ def _call_responses_sse(entry: dict, system_prompt: str, user_prompt: str) -> st
         with client.stream("POST", url, headers=headers, json=payload) as resp:
             ctype = (resp.headers.get("content-type") or "").lower()
             if resp.status_code >= 400 or "text/html" in ctype:
-                body = resp.read().decode("utf-8", errors="replace")[:160]
+                body = resp.read().decode("utf-8", errors="replace")[:350]
                 raise _ResponsesHTTPError(resp.status_code, body)
 
             if "text/event-stream" not in ctype:
                 raw_body = resp.read().decode("utf-8", errors="replace")
                 if any(m in raw_body.lower() for m in ("<!doctype html", "<html", "just a moment", "cloudflare")):
-                    raise _ResponsesHTTPError(resp.status_code, raw_body[:160])
+                    raise _ResponsesHTTPError(resp.status_code, raw_body[:350])
                 data = json.loads(raw_body)
                 return _extract_responses_text(data)
 
@@ -249,7 +249,8 @@ def _call_responses_sse(entry: dict, system_prompt: str, user_prompt: str) -> st
                     if extracted:
                         final_text = extracted
                 elif etype in ("error", "response.failed"):
-                    raise _ResponsesHTTPError(500, json.dumps(ev)[:160])
+                    err_obj = (ev.get("response") or {}).get("error") or ev.get("error") or ev
+                    raise _ResponsesHTTPError(500, json.dumps(err_obj)[:350])
 
             return "".join(deltas).strip() or final_text.strip()
 
@@ -257,7 +258,7 @@ def _call_responses_sse(entry: dict, system_prompt: str, user_prompt: str) -> st
 class ModelRouter:
     """
     Priority-ordered waterfall router supporting /v1/chat/completions (sync or streaming)
-    and /v1/responses SSE, with whole-group cooldowns, optional same-chat continuity,
+    and /v1/responses SSE, with per-model cooldowns, optional same-chat continuity,
     and configurable strike-based worker benching per run.
     """
 
@@ -481,7 +482,7 @@ class ModelRouter:
             entry["group"]["inflight"] = max(0, entry["group"]["inflight"] - 1)
 
     def _record(self, entry: dict, ok: bool, dt: float, err_key: str = "", detail: str = ""):
-        clean_detail = re.sub(r"\s+", " ", self._scrub(detail)).strip()[:100].replace("|", "/") if detail else ""
+        clean_detail = re.sub(r"\s+", " ", self._scrub(detail)).strip()[:180].replace("|", "/") if detail else ""
         with self._lock:
             st = entry["stats"]
             st["calls"] += 1
@@ -643,7 +644,7 @@ class ModelRouter:
                 safe_e = self._scrub(str(e))
                 self._record(entry, False, time.monotonic() - t0, "BridgeError", safe_e)
                 entry["group"]["cooldown_until"] = time.monotonic() + (
-                    60.0 if "Timeout" in safe_e else 90.0
+                    45.0 if "Timeout" in safe_e else 60.0
                 )
                 msg = f"{tag}:BridgeError ({safe_e})"
                 print(f"  [router-skip] {msg}", flush=True)
@@ -656,22 +657,22 @@ class ModelRouter:
                     if e.status_code == 403 and "region" in body_lower:
                         entry["group"]["cooldown_until"] = time.monotonic() + 3600.0
                     elif e.status_code in (401, 403, 404):
-                        entry["cooldown_until"] = time.monotonic() + 600.0
+                        entry["cooldown_until"] = time.monotonic() + 300.0
                     elif e.status_code in (500, 502, 503, 504):
-                        entry["group"]["cooldown_until"] = time.monotonic() + 180.0
+                        entry["cooldown_until"] = time.monotonic() + 30.0
                     elif e.status_code == 429:
-                        entry["cooldown_until"] = time.monotonic() + 60.0
-                    elif e.status_code == 400 and "concurren" in body_lower:
-                        entry["group"]["cooldown_until"] = time.monotonic() + 20.0
-                    else:
                         entry["cooldown_until"] = time.monotonic() + 45.0
+                    elif e.status_code == 400 and "concurren" in body_lower:
+                        entry["group"]["cooldown_until"] = time.monotonic() + 15.0
+                    else:
+                        entry["cooldown_until"] = time.monotonic() + 25.0
                 msg = f"{tag}:{err_key}"
                 print(f"  [router-skip] {msg}", flush=True)
                 errors.append(msg)
             except RateLimitError as e:
                 self._record(entry, False, time.monotonic() - t0, "429", str(e))
                 if not self._maybe_bench(entry, "429"):
-                    entry["cooldown_until"] = time.monotonic() + 60.0
+                    entry["cooldown_until"] = time.monotonic() + 45.0
                 msg = f"{tag}:429"
                 print(f"  [router-skip] {msg}", flush=True)
                 errors.append(msg)
@@ -688,25 +689,25 @@ class ModelRouter:
                 self._record(entry, False, time.monotonic() - t0, err_key, raw_body)
                 if not self._maybe_bench(entry, err_key):
                     if e.status_code in (500, 502, 503, 504):
-                        entry["group"]["cooldown_until"] = time.monotonic() + 180.0
+                        entry["cooldown_until"] = time.monotonic() + 30.0
                     elif e.status_code in (401, 403, 404):
-                        entry["cooldown_until"] = time.monotonic() + 600.0
+                        entry["cooldown_until"] = time.monotonic() + 300.0
                     else:
-                        entry["cooldown_until"] = time.monotonic() + 35.0
+                        entry["cooldown_until"] = time.monotonic() + 25.0
                 msg = f"{tag}:{err_key}"
                 print(f"  [router-skip] {msg}", flush=True)
                 errors.append(msg)
             except (APITimeoutError, httpx.TimeoutException) as e:
                 self._record(entry, False, time.monotonic() - t0, "Timeout", str(e))
                 if not self._maybe_bench(entry, "Timeout"):
-                    entry["group"]["cooldown_until"] = time.monotonic() + 120.0
+                    entry["cooldown_until"] = time.monotonic() + 20.0
                 msg = f"{tag}:Timeout"
                 print(f"  [router-skip] {msg}", flush=True)
                 errors.append(msg)
             except (APIConnectionError, httpx.ConnectError) as e:
                 self._record(entry, False, time.monotonic() - t0, "ConnError", str(e))
                 if not self._maybe_bench(entry, "ConnError"):
-                    entry["group"]["cooldown_until"] = time.monotonic() + 120.0
+                    entry["cooldown_until"] = time.monotonic() + 30.0
                 msg = f"{tag}:ConnError"
                 print(f"  [router-skip] {msg}", flush=True)
                 errors.append(msg)
@@ -727,7 +728,7 @@ class ModelRouter:
                 self._record(entry, False, time.monotonic() - t0, type(e).__name__, detail)
                 is_srv = not isinstance(e, json.JSONDecodeError)
                 if not self._maybe_bench(entry, type(e).__name__, is_server_error=is_srv):
-                    entry["cooldown_until"] = time.monotonic() + 25.0
+                    entry["cooldown_until"] = time.monotonic() + 20.0
                 print(f"  [router-skip] {msg}", flush=True)
                 errors.append(msg)
             finally:
