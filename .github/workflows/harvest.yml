@@ -8,7 +8,7 @@ on:
       batch_size:
         description: "Number of candidate tasks to partition and harvest"
         required: false
-        default: "25"
+        default: "50"
 
 concurrency:
   group: dataset-harvest
@@ -17,7 +17,7 @@ concurrency:
 jobs:
   generate-and-push:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
 
     steps:
       - name: Checkout
@@ -40,6 +40,8 @@ jobs:
           TRUSTED_PLANNER_JSON: ${{ secrets.TRUSTED_PLANNER_JSON }}
           TRUSTED_JURY_JSON: ${{ secrets.TRUSTED_JURY_JSON }}
           WORKERS_JSON: ${{ secrets.WORKERS_JSON }}
-          BATCH_SIZE: ${{ github.event.inputs.batch_size || '25' }}
-          CONCURRENCY: "6"
+          BATCH_SIZE: ${{ github.event.inputs.batch_size || '50' }}
+          PLAN_CHUNK_SIZE: "10"
+          MAX_RUN_MINUTES: "105"
+          CONCURRENCY: "8"
         run: python -u pipeline.py
