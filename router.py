@@ -19,6 +19,10 @@ _IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _GENERIC_LABELS = {
     "api", "sub", "www", "inference", "integrate", "free", "cloud", "prod", "app", "gateway",
 }
+_TRANSIENT_ERRORS = {
+    "429", "HTTP-429", "Timeout", "ConnError", "WAF/HTML",
+    "HTTP-500", "HTTP-502", "HTTP-503", "HTTP-504",
+}
 
 
 class _ResponsesHTTPError(Exception):
@@ -207,7 +211,7 @@ def _call_responses_sse(entry: dict, system_prompt: str, user_prompt: str) -> st
     deadline = time.monotonic() + entry["timeout"]
     http_timeout = httpx.Timeout(
         connect=20.0,
-        read=min(entry["timeout"], 160.0),
+        read=min(entry["timeout"], 170.0),
         write=30.0,
         pool=20.0,
     )
@@ -258,8 +262,8 @@ def _call_responses_sse(entry: dict, system_prompt: str, user_prompt: str) -> st
 class ModelRouter:
     """
     Priority-ordered waterfall router supporting /v1/chat/completions (sync or streaming)
-    and /v1/responses SSE, with per-model cooldowns, optional same-chat continuity,
-    and configurable strike-based worker benching per run.
+    and /v1/responses SSE, with adaptive cooldowns, optional same-chat continuity,
+    and strike-based worker benching per run.
     """
 
     def __init__(
@@ -372,6 +376,16 @@ class ModelRouter:
                 strikes = entry["consec_server_errors"]
                 if strikes < limit:
                     return False
+                if reason in _TRANSIENT_ERRORS:
+                    # Peak-hour overload: cool down 90s instead of permanently banning primary slots
+                    entry["consec_server_errors"] = 0
+                    entry["cooldown_until"] = max(entry["cooldown_until"], time.monotonic() + 90.0)
+                    tag = f"{gname}/{entry['name']}"
+                    print(
+                        f"  [router-cooldown] {tag} cooling down 90s after {strikes}x {reason}",
+                        flush=True,
+                    )
+                    return True
                 already = entry["benched"]
                 entry["benched"] = True
                 entry["bench_reason"] = f"{reason} ({strikes}x)"
@@ -379,7 +393,7 @@ class ModelRouter:
             if not already:
                 tag = f"{gname}/{entry['name']}"
                 print(
-                    f"  [router-bench] {tag} disabled for rest of run ({reason}, {strikes}/{limit} server errors)",
+                    f"  [router-bench] {tag} disabled for rest of run ({reason}, {strikes}/{limit} hard errors)",
                     flush=True,
                 )
             return True
@@ -456,25 +470,14 @@ class ModelRouter:
                             g["inflight"] += 1
                             return e, 0.0
 
-                    any_ready_but_busy = any(
-                        e["cooldown_until"] <= now and e["group"]["cooldown_until"] <= now
-                        for e in candidates
-                    )
-                    if not any_ready_but_busy:
-                        chosen = min(
-                            candidates,
-                            key=lambda x: max(x["cooldown_until"], x["group"]["cooldown_until"]),
-                        )
-                        g = chosen["group"]
-                        if g["inflight"] < g["max_inflight"]:
-                            wait = max(0.0, max(chosen["cooldown_until"], g["cooldown_until"]) - now)
-                            chosen["inflight"] += 1
-                            g["inflight"] += 1
-                            return chosen, min(wait, 10.0)
+                    # If all candidates are cooling down past our remaining wait budget, bail cleanly
+                    soonest = min(max(x["cooldown_until"], x["group"]["cooldown_until"]) for x in candidates)
+                    if soonest > deadline:
+                        return None, 0.0
 
             if time.monotonic() >= deadline:
                 return None, 0.0
-            time.sleep(0.3)
+            time.sleep(0.5)
 
     def _release(self, entry: dict):
         with self._lock:
@@ -700,7 +703,7 @@ class ModelRouter:
             except (APITimeoutError, httpx.TimeoutException) as e:
                 self._record(entry, False, time.monotonic() - t0, "Timeout", str(e))
                 if not self._maybe_bench(entry, "Timeout"):
-                    entry["cooldown_until"] = time.monotonic() + 20.0
+                    entry["cooldown_until"] = time.monotonic() + 25.0
                 msg = f"{tag}:Timeout"
                 print(f"  [router-skip] {msg}", flush=True)
                 errors.append(msg)
