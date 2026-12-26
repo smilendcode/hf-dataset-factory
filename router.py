@@ -36,10 +36,6 @@ class _BridgeError(Exception):
     pass
 
 
-class ParseFormatError(ValueError):
-    pass
-
-
 def _collect_private_tokens(base_url: str) -> list[str]:
     host = (urlparse(base_url).netloc or "").split(":")[0].lower().strip()
     if not host or host in ("localhost", "127.0.0.1", "::1"):
@@ -326,9 +322,8 @@ def _call_responses_sse(
 class ModelRouter:
     """
     Priority-ordered waterfall router supporting /v1/chat/completions (sync or streaming)
-    and /v1/responses SSE, with escalating cooldowns, prompt-cache tracking, custom output
-    parsers (JSON or tagged fenced code blocks), optional same-chat continuity, and
-    strike-based worker benching per run.
+    and /v1/responses SSE, with JSON or fenced-text output parsing, escalating cooldowns,
+    prompt-cache tracking, optional same-chat continuity, and per-run worker benching.
     """
 
     def __init__(
@@ -405,7 +400,7 @@ class ModelRouter:
                         "inflight": 0,
                         "cooldown_until": 0.0,
                         "benched": False,
-                        "supports_json_mode": True,
+                        "supports_json_mode": bool(m.get("supports_json_mode", cfg.get("supports_json_mode", True))),
                         "supports_stream_usage": True,
                         "supports_cache_key": m_api == "responses",
                         "supports_chat_id": bool(m.get("supports_chat_id", cfg.get("supports_chat_id", False))),
@@ -481,6 +476,8 @@ class ModelRouter:
         if not self.one_strike_bench:
             return False
         if gname in self.bench_exempt_groups:
+            return False
+        if not is_server_error:
             return False
         with self._lock:
             already = entry["benched"]
@@ -630,8 +627,6 @@ class ModelRouter:
         only_tags: tuple[str, ...] | None = None,
         extra_messages: list[dict] | None = None,
         cache_key: str | None = None,
-        parser=None,
-        use_json_mode: bool = True,
     ) -> tuple[dict, str]:
         data, tag, _ = self.chat_json_with_meta(
             system_prompt,
@@ -641,8 +636,6 @@ class ModelRouter:
             only_tags=only_tags,
             extra_messages=extra_messages,
             cache_key=cache_key,
-            parser=parser,
-            use_json_mode=use_json_mode,
         )
         return data, tag
 
@@ -655,20 +648,88 @@ class ModelRouter:
         only_tags: tuple[str, ...] | None = None,
         extra_messages: list[dict] | None = None,
         cache_key: str | None = None,
-        parser=None,
-        use_json_mode: bool = True,
     ) -> tuple[dict, str, str | None]:
+        return self._run_request(
+            system_prompt,
+            user_prompt,
+            temperature=temperature,
+            chat_id=chat_id,
+            only_tags=only_tags,
+            extra_messages=extra_messages,
+            cache_key=cache_key,
+            parser=_extract_json,
+            force_json=True,
+        )
+
+    def chat_text(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float = 0.7,
+        chat_id: str | None = None,
+        only_tags: tuple[str, ...] | None = None,
+        extra_messages: list[dict] | None = None,
+        cache_key: str | None = None,
+        parser=None,
+    ) -> tuple[object, str]:
+        data, tag, _ = self.chat_text_with_meta(
+            system_prompt,
+            user_prompt,
+            temperature=temperature,
+            chat_id=chat_id,
+            only_tags=only_tags,
+            extra_messages=extra_messages,
+            cache_key=cache_key,
+            parser=parser,
+        )
+        return data, tag
+
+    def chat_text_with_meta(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float = 0.7,
+        chat_id: str | None = None,
+        only_tags: tuple[str, ...] | None = None,
+        extra_messages: list[dict] | None = None,
+        cache_key: str | None = None,
+        parser=None,
+    ) -> tuple[object, str, str | None]:
+        return self._run_request(
+            system_prompt,
+            user_prompt,
+            temperature=temperature,
+            chat_id=chat_id,
+            only_tags=only_tags,
+            extra_messages=extra_messages,
+            cache_key=cache_key,
+            parser=parser,
+            force_json=False,
+        )
+
+    def _run_request(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float = 0.7,
+        chat_id: str | None = None,
+        only_tags: tuple[str, ...] | None = None,
+        extra_messages: list[dict] | None = None,
+        cache_key: str | None = None,
+        parser=None,
+        force_json: bool = True,
+    ):
         if not self.entries:
             if self.fallback and only_tags is None:
-                return self.fallback.chat_json_with_meta(
+                return self.fallback._run_request(
                     system_prompt,
                     user_prompt,
-                    temperature,
+                    temperature=temperature,
                     chat_id=chat_id,
                     extra_messages=extra_messages,
                     cache_key=cache_key,
                     parser=parser,
-                    use_json_mode=use_json_mode,
+                    force_json=force_json,
                 )
             raise RuntimeError("No slots configured.")
 
@@ -692,7 +753,7 @@ class ModelRouter:
             t0 = time.monotonic()
             try:
                 if entry["api"] == "responses":
-                    eff_key = cache_key or f"hf-worker-{entry['group']['name']}-v2"
+                    eff_key = cache_key or f"hf-worker-{entry['group']['name']}-v1"
                     content, prompt_tok, cached_tok = _call_responses_sse(
                         entry,
                         system_prompt,
@@ -712,7 +773,7 @@ class ModelRouter:
                         "temperature": temperature,
                         "messages": msgs,
                     }
-                    if use_json_mode and entry["supports_json_mode"]:
+                    if force_json and entry["supports_json_mode"]:
                         kwargs["response_format"] = {"type": "json_object"}
                     if entry["reasoning_effort"]:
                         kwargs["reasoning_effort"] = entry["reasoning_effort"]
@@ -766,7 +827,7 @@ class ModelRouter:
                         try:
                             raw_resp = entry["client"].chat.completions.with_raw_response.create(**kwargs)
                         except BadRequestError:
-                            if "response_format" in kwargs and entry["supports_json_mode"]:
+                            if "response_format" in kwargs:
                                 entry["supports_json_mode"] = False
                                 kwargs.pop("response_format", None)
                                 raw_resp = entry["client"].chat.completions.with_raw_response.create(**kwargs)
@@ -786,7 +847,7 @@ class ModelRouter:
                 if stripped.lstrip(" [*#`").startswith(("Bridge Error", "Bridge Timeout")):
                     raise _BridgeError(stripped[:160])
 
-                parsed = parser(content) if parser is not None else _extract_json(content)
+                result = parser(content) if parser is not None else content
                 self._record(
                     entry,
                     True,
@@ -794,7 +855,7 @@ class ModelRouter:
                     prompt_tokens=prompt_tok,
                     cached_tokens=cached_tok,
                 )
-                return parsed, tag, returned_chat_id
+                return result, tag, returned_chat_id
 
             except _BridgeError as e:
                 safe_e = self._scrub(str(e))
@@ -873,23 +934,19 @@ class ModelRouter:
                 print(f"  [router-skip] {msg}", flush=True)
                 errors.append(msg)
             except Exception as e:
-                is_parse = isinstance(e, (json.JSONDecodeError, ParseFormatError))
-                if is_parse:
+                is_format_err = isinstance(e, (json.JSONDecodeError, ValueError))
+                if is_format_err:
                     flat = re.sub(r"\s+", " ", self._scrub(content or "")).strip()
-                    if not flat:
-                        preview = "<empty>"
-                    elif len(flat) <= 160:
-                        preview = flat
-                    else:
-                        preview = f"{flat[:80]} ... {flat[-80:]}"
-                    err_msg = e.msg if isinstance(e, json.JSONDecodeError) else str(e)
-                    detail = f"{err_msg} | {preview}"
-                    msg = f"{tag}:{type(e).__name__} ({detail})"
+                    preview = "<empty>" if not flat else (flat if len(flat) <= 160 else f"{flat[:80]} ... {flat[-80:]}")
+                    detail = f"{e} | {preview}"
+                    err_label = "FormatError" if isinstance(e, ValueError) else "JSONDecodeError"
+                    msg = f"{tag}:{err_label} ({detail[:140]})"
                 else:
                     detail = self._scrub(str(e))
-                    msg = f"{tag}:{type(e).__name__}"
-                self._record(entry, False, time.monotonic() - t0, type(e).__name__, detail)
-                if not self._maybe_bench(entry, type(e).__name__, is_server_error=not is_parse):
+                    err_label = type(e).__name__
+                    msg = f"{tag}:{err_label}"
+                self._record(entry, False, time.monotonic() - t0, err_label, detail)
+                if not self._maybe_bench(entry, err_label, is_server_error=not is_format_err):
                     entry["cooldown_until"] = time.monotonic() + 20.0
                 print(f"  [router-skip] {msg}", flush=True)
                 errors.append(msg)
@@ -897,14 +954,14 @@ class ModelRouter:
                 self._release(entry)
 
         if self.fallback and only_tags is None:
-            return self.fallback.chat_json_with_meta(
+            return self.fallback._run_request(
                 system_prompt,
                 user_prompt,
-                temperature,
+                temperature=temperature,
                 chat_id=chat_id,
                 extra_messages=extra_messages,
                 cache_key=cache_key,
                 parser=parser,
-                use_json_mode=use_json_mode,
+                force_json=force_json,
             )
         raise RuntimeError(" | ".join(errors[-5:]) or "All worker slots busy or cooling down")
